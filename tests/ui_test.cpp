@@ -5503,7 +5503,47 @@ def create_provider(context): return Interactive(context)
     backend->setWorkspace(QUrl::fromLocalFile(workspace.path()).toString());
 
     backend->setFontScale(2);window->setProperty("settingsTab",3);window->setProperty("page","settings");QTest::qWait(100);click("openDesktopPluginsButton");QTest::qWait(250);
-    QVERIFY(find("desktopPluginSearch")->isVisible());backend->setFontScale(1);window->setProperty("settingsTab",0);window->setProperty("page","chat");
+    auto searchField = find("desktopPluginSearch");
+    auto listing = find("desktopPluginInstalledList");
+    auto breadcrumb = find("backFromDesktopPluginsButton");
+    auto page = find("desktopPluginsPage");
+    auto settings = find("settingsScroll");
+    QVERIFY(searchField && listing && breadcrumb && page && settings);
+    auto outer = qobject_cast<QQuickItem *>(settings->property("contentItem").value<QObject *>());
+    QVERIFY(outer);
+    const auto tallHeight = listing->height();
+    const auto originalSize = window->size();
+    const auto restore = qScopeGuard([&] {
+      window->resize(originalSize);
+      backend->setFontScale(1);
+      window->setProperty("settingsTab", 0);
+      window->setProperty("page", "chat");
+    });
+    window->resize(window->minimumWidth(), window->minimumHeight());
+    QTRY_VERIFY(listing->height() > 0 && listing->height() < tallHeight);
+    QVERIFY(page->mapToItem(outer, QPointF(0, page->height())).y() <= outer->height() + 1);
+    const auto breadcrumbY = breadcrumb->mapToScene(QPointF()).y();
+    const auto initialListY = listing->property("contentY").toReal();
+    const auto wheel = [&](QQuickItem *item, int delta) {
+      const auto pos = point(item);
+      QWheelEvent event(pos, window->mapToGlobal(pos), QPoint(), QPoint(0, delta),
+                        Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+      QCoreApplication::sendEvent(window, &event);
+    };
+    wheel(searchField, -1200);
+    QCOMPARE(listing->property("contentY").toReal(), initialListY);
+    wheel(listing, -1200);
+    QTRY_VERIFY(listing->property("contentY").toReal() > initialListY);
+    QTRY_VERIFY(!listing->property("moving").toBool());
+    QVERIFY(QMetaObject::invokeMethod(listing, "positionViewAtEnd"));
+    QTRY_VERIFY(listing->property("atYEnd").toBool());
+    wheel(listing, -1200);
+    QCoreApplication::processEvents();
+    QVERIFY(qAbs(outer->property("contentY").toReal()) < 1);
+    QCOMPARE(breadcrumb->mapToScene(QPointF()).y(), breadcrumbY);
+    window->grabWindow().save(output + "/desktop-plugin-manager-compact.png");
+    click("backFromDesktopPluginsButton");
+    QTRY_VERIFY(outer->property("interactive").toBool());
   }
   void desktopPluginZipLifecycle() {
     auto manager=qobject_cast<DesktopPlugins*>(backend->desktopPlugins());QVERIFY(manager);
