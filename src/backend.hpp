@@ -1,6 +1,7 @@
 #pragma once
 #include "conversation_search.hpp"
 #include "chatmodel.hpp"
+#include "sidebar_model.hpp"
 #include "store.hpp"
 #include "webview_support.hpp"
 #include "document_preview.hpp"
@@ -280,7 +281,8 @@ class Backend : public QObject {
   Q_PROPERTY(QStringList availableFonts READ availableFonts CONSTANT)
   Q_PROPERTY(QString lineSpacing READ lineSpacing NOTIFY typographyChanged)
   Q_PROPERTY(QString userDataDirectory READ userDataDirectory CONSTANT)
-  Q_PROPERTY(QVariantList projectRows READ projectRows NOTIFY sidebarChanged)
+  Q_PROPERTY(QVariantList projectRows READ sidebarRows NOTIFY sidebarChanged)
+  Q_PROPERTY(QAbstractItemModel* projectModel READ projectModel CONSTANT)
   Q_PROPERTY(QObject *sessionFiles READ sessionFiles CONSTANT)
   Q_PROPERTY(int sidebarWidth READ sidebarWidth NOTIFY layoutChanged)
   Q_PROPERTY(bool sidebarCollapsed READ sidebarCollapsed NOTIFY layoutChanged)
@@ -440,6 +442,8 @@ public:
   Q_INVOKABLE bool setProviderNetwork(QString id, QString mode, QString address, QString caFile);
   Q_INVOKABLE QString requestReport(QString id) const;
   QVariantList projectRows() const;
+  QVariantList sidebarRows() const { return sidebarModel.snapshot(); }
+  QAbstractItemModel *projectModel() { return &sidebarModel; }
   QObject *sessionFiles() const { return files; }
   int sidebarWidth() const {
     return store.data["ui"].toMap().value("sidebarWidth", 244).toInt();
@@ -654,6 +658,7 @@ private:
   quint64 selectionEpoch = 0;
   bool selectionPreparing = false;
   ChatModel chat;
+  SidebarModel sidebarModel;
   Providers *providers;
   PiManagement *management;
   Skills *skills = nullptr;

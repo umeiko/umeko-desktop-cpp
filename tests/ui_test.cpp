@@ -89,8 +89,8 @@ class NativeUiTests : public QObject {
   QString mediaImage, mediaReport;
   QList<QUrl> openedUrls;
   QString nativeHistory;
-  QQuickItem *find(QString name) {
-    QList<QQuickItem *> items{window->contentItem()};
+  QQuickItem *find(QString name, QQuickWindow *target = nullptr) {
+    QList<QQuickItem *> items{(target ? target : window)->contentItem()};
     while (!items.isEmpty()) {
       auto item = items.takeLast();
       if (item->objectName() == name)
@@ -846,6 +846,83 @@ private slots:
     window->setProperty("page", "chat");
     backend->saveSidebarLayout(244, false);
     QTRY_VERIFY_WITH_TIMEOUT(!motion->property("moving").toBool(), 4000);
+  }
+  void sidebarSessionSwitchKeepsScrollPosition() {
+    const auto reactivateMain = qScopeGuard([&] {
+      window->requestActivate();
+      QTRY_VERIFY(window->isActive());
+    });
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    Store seed(profile.path());
+    auto workspace = profile.filePath("workspace");
+    QVERIFY(QDir().mkpath(workspace));
+    seed.data["workspace"] = workspace;
+    seed.data["projects"] = QVariantList{QVariantMap{{"id", "scroll-project"}, {"path", workspace}, {"name", "Scroll fixture"}}};
+    seed.data["activeProject"] = "scroll-project";
+    auto agent = seed.data["agent"].toMap();
+    agent["agentDir"] = profile.filePath("agent");
+    seed.data["agent"] = agent;
+    QVERIFY(seed.save());
+    QVariantList sessions;
+    for (int number = 0; number < 240; ++number) {
+      const auto id = QString("scroll-chat-%1").arg(number);
+      const auto file = profile.filePath(id + ".jsonl");
+      const QJsonObject header{{"type", "session"}, {"version", 3}, {"id", id}, {"cwd", workspace}};
+      const QJsonObject message{{"type", "message"}, {"id", "first"}, {"parentId", QJsonValue::Null},
+                                {"message", QJsonObject{{"role", "user"}, {"content", id}}}};
+      QFile log(file);
+      QVERIFY(log.open(QIODevice::WriteOnly));
+      const auto data = QJsonDocument(header).toJson(QJsonDocument::Compact) + '\n' +
+                        QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n';
+      QCOMPARE(log.write(data), data.size());
+      sessions.append(QVariantMap{{"id", id}, {"file", file}, {"workspace", workspace}, {"title", id}});
+    }
+    QVERIFY(seed.saveSessions(sessions));
+    Backend fixture(root, profile.path());
+    QQmlApplicationEngine fixtureEngine;
+    fixtureEngine.addImportPath(root + "/app/qml");
+    fixtureEngine.rootContext()->setContextProperty("backend", &fixture);
+    fixtureEngine.load(QUrl::fromLocalFile(root + "/app/qml/Main.qml"));
+    QVERIFY(!fixtureEngine.rootObjects().isEmpty());
+    auto target = qobject_cast<QQuickWindow *>(fixtureEngine.rootObjects().first());
+    QVERIFY(target);
+    target->requestActivate();
+    auto list = find("projectList", target);
+    QVERIFY(list);
+    QCOMPARE(list->property("count").toInt(), 241);
+    QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtIndex", Q_ARG(int, 171), Q_ARG(int, 0)));
+    QTRY_VERIFY(find("sidebarRow_scroll-chat-173", target));
+    const auto offset = list->property("contentY").toReal();
+    QVERIFY(offset > 1000);
+    qreal maximumShift = 0;
+    QQmlExpression scroll(fixtureEngine.rootContext(), list, "contentY");
+    scroll.setNotifyOnValueChanged(true);
+    scroll.evaluate();
+    connect(&scroll, &QQmlExpression::valueChanged, &scroll, [&] {
+      maximumShift = qMax(maximumShift, qAbs(scroll.evaluate().toReal() - offset));
+    });
+    for (const auto id : {"scroll-chat-173", "scroll-chat-174", "scroll-chat-173"}) {
+      auto item = find("sidebarRow_" + QString(id), target);
+      QVERIFY(item);
+      const auto position = point(item);
+      const auto rowTop = item->mapToScene(QPointF{}).y();
+      QVERIFY(list->contains(list->mapFromScene(position)));
+      QTest::mouseClick(target, Qt::LeftButton, Qt::NoModifier, position);
+      QTRY_COMPARE_WITH_TIMEOUT(fixture.activeSession(), QString(id), 6000);
+      QTRY_VERIFY(!target->property("sidebarSwitching").toBool());
+      const int index = QString(id).section('-', -1).toInt() + 1;
+      QTRY_COMPARE(list->property("currentIndex").toInt(), index);
+      auto highlight = find("sidebarHighlight", target);
+      QVERIFY(highlight);
+      QTRY_VERIFY(qAbs(highlight->mapToScene(QPointF{}).y() - rowTop) < 1);
+      qInfo() << id << "sidebar offset" << offset << "->" << list->property("contentY").toReal()
+              << "maximum displacement" << maximumShift;
+      QVERIFY(maximumShift < 1);
+      item = find("sidebarRow_" + QString(id), target);
+      QVERIFY(item);
+      QCOMPARE(point(item), position);
+    }
   }
   void screenshotsAndPortraits() {
     auto mascot = find("welcomeMascot");

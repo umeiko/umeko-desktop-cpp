@@ -79,7 +79,9 @@ ApplicationWindow {
         backend.sessionPreview.cancel(); chatCover.cancel()
     }
     function selectSidebar(row) {
-        if (row.selected && !sidebarSwitching && (row.kind === "session" || !backend.activeSession)) { window.page = "chat"; return }
+        const active = backend.activeSession
+        const selected = row.kind === "session" ? row.id === active : row.selected && !active
+        if (selected && !sidebarSwitching) { window.page = "chat"; return }
         backend.sessionPreview.cancel(); sidebarToken++
         pendingSidebarKind = row.kind; pendingSidebarTitle = row.title; pendingSidebarId = row.id
         sidebarFrames = 0; sidebarStarted = false; sidebarPrepared = false
@@ -279,15 +281,23 @@ ApplicationWindow {
             ListView {
                 id: sessionList; objectName: "projectList"
                 x: 12; y: recentLabel.y + Theme.control(28); width: parent.width - 24; height: apiStatus.y - y - 16
-                spacing: 2; clip: true; model: backend.projectRows
-                currentIndex: backend.projectRows.findIndex(row => window.sidebarSwitching ? row.id === window.pendingSidebarId && row.kind === window.pendingSidebarKind : row.selected && (row.kind === "session" || row.kind === "project" && !backend.activeSession))
+                spacing: 2; clip: true; model: backend.projectModel
+                currentIndex: {
+                    const active = backend.activeSession
+                    return backend.projectRows.findIndex(row => {
+                        if (window.sidebarSwitching) return row.id === window.pendingSidebarId && row.kind === window.pendingSidebarKind
+                        if (active) return row.kind === "session" && row.id === active
+                        return row.kind === "project" && row.selected
+                    })
+                }
                 highlightFollowsCurrentItem: false
                 PidMotion { id: sidebarMotion; objectName: "sidebarPidMotion"; targetRect: Qt.rect(0,sessionList.currentItem ? sessionList.currentItem.y : 0,sessionList.width,sessionList.currentItem ? sessionList.currentItem.height : 34) }
                 highlight: Rectangle { objectName: "sidebarHighlight"; x: sidebarMotion.value.x; y: sidebarMotion.value.y; width: sidebarMotion.value.width; height: sidebarMotion.value.height; radius: 7; color: Theme.surface; visible: sessionList.currentIndex >= 0 && window.page === "chat"; z: -1 }
 
                 Text { font.family: Theme.fontFamily; visible: sessionList.count === 0; x: 17; y: 8; text: backend.showArchived ? I18n.t("暂无归档会话") : I18n.t("暂无项目"); font.pixelSize: Theme.font(11, visible); color: Theme.muted }
                 delegate: Item {
-                    required property var modelData
+                    required property var row
+                    readonly property var modelData: row
                     objectName: "sidebarRow_" + modelData.id
                     width: sessionList.width; height: modelData.kind === "project" ? 38 : 34
                     Rectangle { anchors.fill: parent; radius: 7; color: projectDrop.containsDrag && projectDrop.sessionDrop && projectDrop.targetProjectId === modelData.id ? Theme.accentBg : rowMouse.containsMouse && !(window.sidebarSwitching ? window.pendingSidebarId === modelData.id : modelData.selected) ? Theme.hover : "transparent" }
