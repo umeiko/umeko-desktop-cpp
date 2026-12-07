@@ -12,6 +12,7 @@ import {createGunzip, createInflateRaw, crc32} from 'node:zlib';
 import {Readable, Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {fileURLToPath} from 'node:url';
+import {createInterface} from 'node:readline';
 
 const MAX_ARCHIVE = 2 * 1024 ** 3, MAX_EXPANDED = 8 * 1024 ** 3;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -571,13 +572,40 @@ export async function prepare(job, jobFile) {
   status('prepared','独立安装器已准备就绪',1,{jobFile,helperExe});
 }
 
-async function renameRetry(source, target) {
+async function renameRetry(source, target, {language, onBlocked} = {}) {
   for (let attempt = 0; ; attempt++) {
     try {await fsp.rename(source,target); return;}
-    catch (error) {if (attempt >= 30 || !['EPERM','EACCES','EBUSY'].includes(error.code)) throw error; await sleep(200);}
+    catch (error) {
+      if (!['EPERM','EACCES','EBUSY'].includes(error.code)) throw error;
+      if (attempt < 30) {
+        await sleep(200);
+        continue;
+      }
+      if (!onBlocked) throw error;
+      error.message = language === 'en'
+        ? 'The installation folder is being used by another program. Close it and try again.'
+        : '安装目录正被其他程序使用，请关闭占用程序后重试。';
+      if (!await onBlocked(error)) throw error;
+      attempt = -1;
+    }
   }
 }
-export async function install(job, jobFile) {
+async function waitForInstallRetry(error) {
+  const input = createInterface({input:process.stdin});
+  try {
+    status('blocked',error.message);
+    for await (const line of input) {
+      if (line !== 'retry') continue;
+      status('installing','正在安装新版本…',0.9);
+      return true;
+    }
+    return false;
+  } finally {
+    input.close();
+  }
+}
+
+export async function install(job, jobFile, {onBlocked} = {}) {
   // The UI creates this marker only after it has loaded successfully. The parent
   // quits only after seeing it, so a failed helper launch never closes the app.
   status('waiting','正在等待主程序与所有 agent 退出…');
@@ -615,7 +643,8 @@ export async function install(job, jobFile) {
     }
     backup = installDir + '.previous-' + randomUUID();
     status('installing','正在安装新版本…',0.9);
-    await renameRetry(installDir,backup); moved = true;
+    // Wait for a manual retry only while the old installation is still intact.
+    await renameRetry(installDir,backup,{language:job.language,onBlocked}); moved = true;
     try {await renameRetry(payload,installDir); activated = true;}
     catch (error) {await renameRetry(backup,installDir); moved = false; throw error;}
     await writeJSON(jobFile + '.result',{backup,installDir,version:job.version});
@@ -644,7 +673,7 @@ async function cleanup(job, jobFile) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const [mode, jobFile] = process.argv.slice(2);
+    const [mode, jobFile, flag] = process.argv.slice(2);
     if(mode==='metadata') {
       if(!/^https:\/\/api\.github\.com\/repos\/umeiko\/umeko-desktop(?:-cpp)?\/releases\/(latest|tags\/v[0-9A-Za-z.-]+)$/.test(jobFile))throw Error('版本检查地址无效');
       const response=await request(jobFile), chunks=[];let size=0;
@@ -664,7 +693,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       finally {process.stdin.removeListener('data',input);process.stdin.pause();}
     }
     else if (mode === 'prepare') await prepare(job,jobFile);
-    else if (mode === 'install') await install(job,jobFile);
+    else if (mode === 'install') await install(job,jobFile,{onBlocked:flag==='--interactive' ? waitForInstallRetry : undefined});
     else if (mode === 'cleanup') await cleanup(job,jobFile);
     else throw Error('未知更新操作');
     }

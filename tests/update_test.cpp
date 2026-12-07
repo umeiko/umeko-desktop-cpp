@@ -13,11 +13,14 @@ class UpdateTests : public QObject {
 private slots:
   void installer_data() {
     QTest::addColumn<bool>("badHash");
-    QTest::newRow("successful-install") << false;
-    QTest::newRow("changed-package") << true;
+    QTest::addColumn<bool>("locked");
+    QTest::newRow("successful-install") << false << false;
+    QTest::newRow("changed-package") << true << false;
+    QTest::newRow("retry-after-folder-lock") << false << true;
   }
   void installer() {
     QFETCH(bool,badHash);
+    QFETCH(bool,locked);
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const auto root = QStringLiteral(UMEKO_SOURCE_DIR);
@@ -51,7 +54,29 @@ private slots:
     QVERIFY(U::writeJson(jobFile,QVariantMap{{"installDir",target},{"executable",target+"/"+executable},{"archive",archive},
       {"sha256",badHash?QString(64,'0'):QString::fromLatin1(digest)},{"version","v0.3.0"},{"payloadRelative","UmekoCpp"},
       {"resourceRelative",""},{"parentPid",2147483647}}));
-    UpdateInstaller installer(jobFile,root);
+    auto workerRoot = root;
+    const auto held = jobFile + ".held";
+    if (locked) {
+      QVERIFY(U::writeJson(held, QVariantMap{}));
+      workerRoot = directory.path() + "/worker";
+      QVERIFY(QDir().mkpath(workerRoot + "/runtime"));
+      QFile original(root + "/runtime/update-engine.mjs");
+      QFile instrumented(workerRoot + "/runtime/update-engine.mjs");
+      QVERIFY(original.open(QIODevice::ReadOnly) && instrumented.open(QIODevice::WriteOnly));
+      const QByteArray fault = R"js(
+import lockFs from 'node:fs';
+import lockPromises from 'node:fs/promises';
+const renameWithoutLock = lockPromises.rename;
+lockPromises.rename = (source, target) => {
+  if (target.includes('.previous-') && lockFs.existsSync(process.argv[3] + '.held'))
+    throw Object.assign(Error('busy'), {code:'EBUSY'});
+  return renameWithoutLock(source, target);
+};
+)js";
+      const auto worker = fault + original.readAll();
+      QCOMPARE(instrumented.write(worker), worker.size());
+    }
+    UpdateInstaller installer(jobFile,workerRoot);
     QQmlApplicationEngine engine;
     QStringList warnings;
     connect(&engine,&QQmlApplicationEngine::warnings,this,[&](const QList<QQmlError>& errors){for(auto e:errors)warnings<<e.toString();});
@@ -59,9 +84,25 @@ private slots:
     engine.load(QUrl::fromLocalFile(root+"/app/qml/Installer.qml"));
     QVERIFY(!engine.rootObjects().isEmpty());
     auto window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());QVERIFY(window);
+    auto retry = window->findChild<QQuickItem*>("retryInstallationButton");
+    QVERIFY(retry && !retry->isVisible());
     installer.begin();
+    if (locked) {
+      QTRY_COMPARE_WITH_TIMEOUT(installer.status()["state"].toString(), QString("blocked"), 10000);
+      QVERIFY(retry->isVisible());
+      QVERIFY(window->findChild<QQuickItem*>("finishInstallationButton")->isVisible());
+      QFile original(target + "/" + executable);
+      QVERIFY(original.open(QIODevice::ReadOnly));
+      QCOMPARE(original.readAll(), QByteArray("old app"));
+      original.close();
+      QVERIFY(QFile::remove(held));
+      window->grabWindow();
+      QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                        retry->mapToScene(retry->boundingRect().center()).toPoint());
+    }
     QTRY_VERIFY_WITH_TIMEOUT(installer.status()["state"] == "complete" || installer.status()["state"] == "error",10000);
     QCOMPARE(installer.status()["state"].toString(),badHash?QString("error"):QString("complete"));
+    QVERIFY(!retry->isVisible());
     QVERIFY(QFileInfo::exists(jobFile+".ready"));
     QFile installed(target+"/"+executable); QVERIFY(installed.open(QIODevice::ReadOnly));
     QCOMPARE(installed.readAll(),badHash?QByteArray("old app"):QByteArray("new app"));

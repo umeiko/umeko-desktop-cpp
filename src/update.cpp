@@ -4,35 +4,41 @@
 UpdateInstaller::UpdateInstaller(QString file, QString root, QObject *parent)
     : QObject(parent), jobFile(file), resourceRoot(root), process(this) {
   job = U::readJson(jobFile, QVariantMap{}).toMap();
-  connect(&process, &QProcess::readyReadStandardOutput, this, [this] {
-    buffer += process.readAllStandardOutput();
-    while (buffer.contains('\n')) {
-      auto at = buffer.indexOf('\n');
-      auto value = QJsonDocument::fromJson(buffer.left(at)).toVariant().toMap();
-      buffer.remove(0, at + 1);
-      if (!value.isEmpty()) {
-        m_status = value;
-        if (value["state"] == "complete" || value["state"] == "error") {
-          terminalStatus = value; m_status["state"] = "finishing"; m_status["message"] = "正在完成安装…";
-        }
-        if (value["state"] == "waiting" && !U::writeJson(jobFile + ".ready", QVariantMap{{"pid", QCoreApplication::applicationPid()}})) {
-          process.kill(); m_status = {{"state", "error"}, {"message", "无法创建安装器启动信号"}};
-        }
-        emit changed();
-      }
-    }
-  });
+  connect(&process, &QProcess::readyReadStandardOutput, this, &UpdateInstaller::consume);
   connect(&process, &QProcess::errorOccurred, this, [this] {
     m_status = {{"state", "error"}, {"message", "安装引擎启动失败：" + process.errorString()}};
     emit changed();
   });
   connect(&process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus exit) {
+    consume();
     if (!terminalStatus.isEmpty()) {m_status = terminalStatus; emit changed();}
     if ((code || exit != QProcess::NormalExit || terminalStatus.isEmpty()) && m_status["state"] != "error") {
       m_status = {{"state", "error"}, {"message", "安装中断。旧版本备份和安装日志已保留。"}};
       emit changed();
     }
+    if (closing) QCoreApplication::quit();
   });
+}
+void UpdateInstaller::consume() {
+  buffer += process.readAllStandardOutput();
+  while (buffer.contains('\n')) {
+    const auto at = buffer.indexOf('\n');
+    const auto value = QJsonDocument::fromJson(buffer.left(at)).toVariant().toMap();
+    buffer.remove(0, at + 1);
+    if (value.isEmpty()) continue;
+
+    m_status = value;
+    if (value["state"] == "complete" || value["state"] == "error") {
+      terminalStatus = value;
+      m_status["state"] = "finishing";
+      m_status["message"] = "正在完成安装…";
+    }
+    if (value["state"] == "waiting" && !U::writeJson(jobFile + ".ready", QVariantMap{{"pid", QCoreApplication::applicationPid()}})) {
+      process.kill();
+      m_status = {{"state", "error"}, {"message", "无法创建安装器启动信号"}};
+    }
+    emit changed();
+  }
 }
 void UpdateInstaller::begin() {
   if (job.isEmpty()) {
@@ -41,9 +47,22 @@ void UpdateInstaller::begin() {
   }
   process.setProcessEnvironment(U::environment());
   U::hideConsole(&process);
-  process.start(U::node(), {resourceRoot + "/runtime/update-engine.mjs", "install", jobFile});
+  process.start(U::node(), {resourceRoot + "/runtime/update-engine.mjs", "install", jobFile, "--interactive"});
+}
+void UpdateInstaller::retry() {
+  if (m_status["state"] != "blocked" || process.state() != QProcess::Running) return;
+  m_status = {{"state", "installing"}, {"progress", 0.9}};
+  emit changed();
+  if (process.write("retry\n") < 0) process.closeWriteChannel();
 }
 void UpdateInstaller::finish() {
+  if (m_status["state"] == "blocked") {
+    closing = true;
+    m_status = {{"state", "finishing"}, {"progress", -1}};
+    emit changed();
+    process.closeWriteChannel();
+    return;
+  }
   if (m_status["state"] == "error") { QCoreApplication::quit(); return; }
   if (m_status["state"] != "complete") return;
   auto executable = job["executable"].toString();

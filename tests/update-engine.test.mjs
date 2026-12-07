@@ -8,6 +8,8 @@ import {deflateRawSync, gzipSync, crc32} from 'node:zlib';
 import {Readable} from 'node:stream';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
+import {createInterface} from 'node:readline';
+import {fileURLToPath} from 'node:url';
 import {selectAsset, download, install, prepare, platformKey, safeName} from '../runtime/update-engine.mjs';
 
 const sha = b => createHash('sha256').update(b).digest('hex');
@@ -152,6 +154,55 @@ test('replacement failure rolls back the existing directory',async t=>{
   try {await assert.rejects(install(job,jobFile),/injected/);} finally {fs.rename=rename;}
   assert.equal(await fs.readFile(job.executable,'utf8'),'old app');
 });
+test('interactive install can retry a busy folder or close cleanly', {timeout:45000}, async t=>{
+  for (const close of [false,true]) {
+    const bytes=zip(entries()), {job,jobFile,base}=await fixture(t,bytes);
+    const held=path.join(base,'held');
+    await fs.writeFile(held,'');
+    const destination=await fs.realpath(job.installDir);
+    const preload=`
+      import fs from 'node:fs';
+      import fsp from 'node:fs/promises';
+      const rename = fsp.rename;
+      fsp.rename = (source, target) => {
+        if (source === ${JSON.stringify(destination)} && fs.existsSync(${JSON.stringify(held)})) {
+          throw Object.assign(Error('busy'), {code:'EBUSY'});
+        }
+        return rename(source, target);
+      };
+    `;
+    const entry=fileURLToPath(new URL('../runtime/update-engine.mjs',import.meta.url));
+    const child=spawn(process.execPath,['--import','data:text/javascript,'+encodeURIComponent(preload),
+      entry,'install',jobFile,'--interactive'],{windowsHide:true,stdio:['pipe','pipe','inherit'],timeout:25000});
+    const exited=once(child,'close');
+    let attempts=0, terminal;
+    try {
+      for await (const line of createInterface({input:child.stdout})) {
+        const status=JSON.parse(line);
+        terminal=status.state;
+        if (status.state !== 'blocked') continue;
+        attempts++;
+        assert.match(status.message,/安装目录正被/);
+        assert.equal(await fs.readFile(job.executable,'utf8'),'old app');
+        if (close) child.stdin.end();
+        else {
+          if (attempts === 2) await fs.unlink(held);
+          child.stdin.write('retry\n');
+        }
+      }
+      assert.equal((await exited)[0],close?1:0);
+    } finally {
+      if (child.exitCode===null && child.signalCode===null) child.kill();
+      await exited;
+    }
+    assert.equal(attempts,close?1:2);
+    assert.equal(terminal,close?'error':'complete');
+    assert.equal(await fs.readFile(job.executable,'utf8'),close?'old app':'new app');
+    assert.deepEqual(await fs.readFile(job.archive),bytes);
+    assert.ok(!(await fs.readdir(base)).some(name=>name.endsWith('.update-lock') || name.startsWith('.umeko-stage-')));
+  }
+});
+
 test('prepare copies the helper executable and runtime outside the install directory',async t=>{
   const {job,jobFile}=await fixture(t,zip(entries()));
   await fs.writeFile(path.join(job.installDir,'build-info.json'),JSON.stringify(info));
