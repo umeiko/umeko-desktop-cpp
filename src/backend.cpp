@@ -16,7 +16,7 @@
 
 Backend::Backend(QString resourceRoot, QString directory, QObject *parent)
     : QObject(parent), store(directory), root(U::cleanPath(resourceRoot)),
-      chat(this) {
+      chat(this), sidebarModel(this) {
   connect(this, &Backend::viewChanged, this, [this] { ++selectionEpoch; });
   connect(this, &Backend::reasoningDetectionChanged, this, &Backend::modelGroupChanged);
   if(!fontFamily().isEmpty()){auto font=QGuiApplication::font();font.setFamily(fontFamily());QGuiApplication::setFont(font);}
@@ -104,6 +104,8 @@ Backend::Backend(QString resourceRoot, QString directory, QObject *parent)
   connect(&appearanceSave, &QTimer::timeout, this, [this] { store.save(); });
   sidebarRefresh.setSingleShot(true);
   sidebarRefresh.setInterval(0);
+  sidebarModel.update(projectRows());
+  connect(this, &Backend::sidebarChanged, this, [this] { sidebarModel.update(projectRows()); });
   connect(&sidebarRefresh,&QTimer::timeout,this,[this]{emit sidebarChanged();});
   connect(this, &Backend::chatChanged, this, [this] {
     chat.update(view->messages);
