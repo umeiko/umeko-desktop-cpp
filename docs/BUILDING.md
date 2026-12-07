@@ -48,7 +48,7 @@ The pinned downloads are approximately 21 MiB (Windows), 24 MiB (macOS) and 33 M
 
 ## Linux input methods
 
-Linux builds require `extra-cmake-modules`, `libxkbcommon-dev`, `libxcb1-dev` and `libx11-dev`. CMake builds the pinned fcitx5-qt 5.1.13 input plugin with the application's own Qt SDK and includes it in the portable package. DBusAddons is included in the plugin; no system Qt input plugin or IBus fallback is required. Keep fcitx5 and your language engine running. Explicit overrides such as `UMEKO_QT_IM_MODULE=ibus ./UmekoCpp` are preserved. See the [input method regression and verification guide](linux-ime-fcitx5.md).
+Linux builds require `extra-cmake-modules`, `libxkbcommon-dev`, `libxcb1-dev` and `libx11-dev`. Install `libxi-dev` for the X11 quick wake shortcut. CMake builds the pinned fcitx5-qt 5.1.13 input plugin with the application's own Qt SDK and includes it in the portable package. DBusAddons is included in the plugin; no system Qt input plugin or IBus fallback is required. Keep fcitx5 and your language engine running. Explicit overrides such as `UMEKO_QT_IM_MODULE=ibus ./UmekoCpp` are preserved. See the [input method regression and verification guide](linux-ime-fcitx5.md).
 
 Native IME composition, desktop credential prompts, file dialogs and interactive terminal appearance require manual checks on an actual desktop. CI checks the real UI and credentials with isolated test data (offscreen on Windows/Linux, Cocoa on macOS); it does not prove every user's desktop configuration.
 

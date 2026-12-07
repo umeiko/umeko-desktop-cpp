@@ -1,5 +1,11 @@
 .pragma library
 var strings = {
+    "快捷唤醒": "Quick wake",
+    "连按两下 Alt，把 Umeko 切到前台。": "Tap Alt twice to bring Umeko to the front.",
+    "连按两下 Option，把 Umeko 切到前台。": "Tap Option twice to bring Umeko to the front.",
+    "Wayland 会话暂不支持双击 Alt。": "Double-tap Alt is unavailable in Wayland sessions.",
+    "当前桌面环境无法启用快捷唤醒。": "Quick wake is unavailable in this desktop environment.",
+    "允许输入监控": "Allow Input Monitoring",
     "模型组": "Model group",
     "启用后可在聊天中选择模型组。遇到网络故障、限流或额度用尽时，会按顺序自动切换到下一个可用模型。": "Select the model group in chat once it is enabled. If a model loses its connection, hits a rate limit, or runs out of quota, the group switches to the next available model in order.",
     "启用模型组": "Enable model group",

@@ -7,6 +7,7 @@
 #include "input_method.hpp"
 #include "update.hpp"
 #include "tray.hpp"
+#include "quick_wake.hpp"
 #include "notifications.hpp"
 #include <QApplication>
 #include <QFontDatabase>
@@ -115,11 +116,13 @@ int main(int argc, char **argv) {
 #endif
     if(!launched)emit backend.toast(backend.language()=="en" ? "Could not start the selected application" : "无法启动所选应用");
   });
+  QuickWake quickWake;
   QQmlApplicationEngine engine;
   engine.addImportPath(root + "/app/qml");
   const auto browserImports = webviewConfiguration()["qmlPath"].toString();
   if (!browserImports.isEmpty()) engine.addImportPath(browserImports);
   engine.rootContext()->setContextProperty("backend", &backend);
+  engine.rootContext()->setContextProperty("quickWake", &quickWake);
   engine.rootContext()->setContextProperty("proxyOnlyLogin",parser.isSet("login-startup")&&!parser.isSet("login-umeko"));
   auto diagnostic = [](QString line) {
     auto path = qEnvironmentVariable("UMEKO_DIAGNOSTICS");
@@ -147,6 +150,17 @@ int main(int argc, char **argv) {
   window->setTitle(app.applicationDisplayName());
   const QIcon trayIcon(root + "/app/icons/yanami-pixel.webp");
   TrayController tray(window, trayIcon);
+  QObject::connect(&quickWake, &QuickWake::wakeRequested, &tray, [&](quint32 timestamp) {
+    tray.restore();
+    quickWake.activate(window, timestamp);
+  });
+  const auto syncQuickWake = [&] {
+    quickWake.setEnabled(ownsInstance && !parser.isSet("smoke") &&
+        backend.store.data["desktop"].toMap().value("quickWakeEnabled", true).toBool());
+  };
+  QObject::connect(&backend, &Backend::desktopSettingsChanged, &quickWake, syncQuickWake);
+  QObject::connect(&app, &QCoreApplication::aboutToQuit, &quickWake, [&] { quickWake.setEnabled(false); });
+  syncQuickWake();
   TaskNotifications notifications(window, tray.systemTray());
   notifications.setLanguage(backend.language());
   QObject::connect(&backend, &Backend::appearanceChanged, &notifications, [&] {notifications.setLanguage(backend.language());});
