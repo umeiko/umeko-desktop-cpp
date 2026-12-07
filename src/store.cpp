@@ -75,7 +75,7 @@ QVariantMap Store::defaults() {
       {"selectedProvider", ""},
       {"selectedModel", ""},
       {"providerRuntime", QVariantMap{}},
-      {"desktop",QVariantMap{{"autoOpenSubmissions",true},{"webDisplay","embedded"},{"chatWidthHints",true}}},
+      {"desktop",QVariantMap{{"autoOpenSubmissions",true},{"webDisplay","embedded"},{"chatWidthHints",true},{"quickWakeEnabled",true}}},
       {"agent", QVariantMap{{"maxContextImages",3},{"toolPermissionMode","auto"},{"maxTokens", 32768},
                             {"outputLimitDefaultVersion", 1},
                             {"instructions", ""},

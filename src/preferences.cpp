@@ -175,14 +175,28 @@ bool Backend::saveDesktopSettings(QString raw) {
   QJsonParseError error;auto doc=QJsonDocument::fromJson(raw.toUtf8(),&error);
   if(error.error!=QJsonParseError::NoError || !doc.isObject())return false;
   auto values=doc.object().toVariantMap(), desktop=store.data["desktop"].toMap();
+  const auto previous = desktop;
   for(auto it=values.cbegin();it!=values.cend();++it) {
-    if(QStringList{"autoOpenSubmissions","chatWidthHints"}.contains(it.key())){if(it.value().metaType().id()!=QMetaType::Bool)return false;}
+    if(QStringList{"autoOpenSubmissions","chatWidthHints","quickWakeEnabled"}.contains(it.key())){if(it.value().metaType().id()!=QMetaType::Bool)return false;}
     else if(it.key()=="webDisplay"){if(!QStringList{"embedded","external"}.contains(it.value().toString()))return false;}
     else return false;
     desktop[it.key()]=it.value();
   }
-  store.data["desktop"]=desktop;store.save();
-  for(const auto &s:records){auto web=webviewConfiguration();web["autoOpen"]=desktop.value("autoOpenSubmissions",true);web["display"]=desktop.value("webDisplay","embedded");writePi(s,{{"type","desktop_settings"},{"webview",web}});}
+  if (desktop == previous) return true;
+  store.data["desktop"] = desktop;
+  if (!store.save()) {
+    store.data["desktop"] = previous;
+    emit toast(store.error);
+    return false;
+  }
+  if (desktop["autoOpenSubmissions"] != previous["autoOpenSubmissions"] ||
+      desktop["webDisplay"] != previous["webDisplay"]) {
+    auto web = webviewConfiguration();
+    web["autoOpen"] = desktop.value("autoOpenSubmissions", true);
+    web["display"] = desktop.value("webDisplay", "embedded");
+    for (const auto &session : records)
+      writePi(session, {{"type", "desktop_settings"}, {"webview", web}});
+  }
   emit changed();emit desktopSettingsChanged();return true;
 }
 bool Backend::openExternalHtml(QString path) {

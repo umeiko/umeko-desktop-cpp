@@ -83,7 +83,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb1-dev libx11-dev extra-cmake-modules libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libegl1 libsecret-1-dev gnome-keyring dbus-x11 fonts-noto-cjk patchelf
+          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb1-dev libx11-dev libxi-dev extra-cmake-modules libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libegl1 libsecret-1-dev gnome-keyring dbus-x11 fonts-noto-cjk patchelf
       - name: Cache Qt SDK
         id: qt-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830

@@ -1,4 +1,5 @@
 #include "tray.hpp"
+#include "quick_wake.hpp"
 #include "notifications.hpp"
 #include "events.hpp"
 #include <QAction>
@@ -16,6 +17,34 @@ protected:
 class TrayTests : public QObject {
   Q_OBJECT
 private slots:
+  void quickWakeRecognizesTwoUnmodifiedTaps() {
+    DoubleAlt gesture;
+    const auto tap = [&gesture](quint32 time) {
+      return gesture.alt(1, true, time) || gesture.alt(1, false, time + 60);
+    };
+    QVERIFY(!tap(100));
+    QVERIFY(tap(280));
+    QVERIFY(!tap(400)); // A triple tap wakes only once.
+    QVERIFY(!tap(1000)); // The pairing interval expired.
+    QVERIFY(!gesture.alt(1, true, 1100));
+    gesture.interrupt(); // A key such as Tab was pressed.
+    QVERIFY(!gesture.alt(1, false, 1170));
+    QVERIFY(!tap(1250));
+
+    gesture = {};
+    QVERIFY(!gesture.alt(1, true, 100));
+    QVERIFY(!gesture.alt(1, true, 400)); // Repeat does not reset the hold time.
+    QVERIFY(!gesture.alt(1, false, 500));
+    QVERIFY(!tap(600));
+    QVERIFY(!gesture.alt(1, true, 800, true)); // Ctrl is already held.
+    QVERIFY(!gesture.alt(1, false, 850));
+    QVERIFY(!tap(900));
+    QVERIFY(tap(1000));
+    QVERIFY(!gesture.alt(2, true, 1100));
+    QVERIFY(!tap(1200)); // A second Alt is already held.
+    QVERIFY(!tap(1300));
+    QVERIFY(!gesture.alt(2, false, 1400));
+  }
   void linuxDesktopAcceptsTheNativeNotification() {
 #ifdef Q_OS_LINUX
     if (!qEnvironmentVariableIsSet("UMEKO_TEST_DESKTOP_NOTIFICATIONS")) QSKIP("Opt in on a real Linux desktop");
