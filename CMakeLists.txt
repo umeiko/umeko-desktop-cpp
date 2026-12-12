@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(UmekoCpp VERSION 0.7.4 LANGUAGES C CXX)
+project(UmekoCpp VERSION 0.7.5 LANGUAGES C CXX)
 if(APPLE)
   # The notification library also links into targets declared in this scope.
   enable_language(OBJCXX)
@@ -91,7 +91,7 @@ set_source_files_properties(app/qml/I18n.qml PROPERTIES QT_QML_SINGLETON_TYPE TR
 # Scan application QML, not the bundled JavaScript engine or generated packages.
 set_property(TARGET UmekoCpp PROPERTY QT_QML_IMPORT_SCANNER_EXTRA_ARGS
   -exclude runtime -exclude build -exclude .tools -exclude .deps -exclude release-assets)
-qt_add_qml_module(UmekoCpp URI Umeko.App VERSION 1.0 QML_FILES ${UI_QML} RESOURCES app/qml/UmekoStyle/qmldir app/qml/skill.svg ${UI_IMAGES} app/icons/yanami-installer.png app/icons/yanami-installing.png app/qml/qmldir app/theme-prompt.txt app/character-defaults.json app/provider-presets.json NO_CACHEGEN)
+qt_add_qml_module(UmekoCpp URI Umeko.App VERSION 1.0 QML_FILES ${UI_QML} RESOURCES app/qml/UmekoStyle/qmldir app/qml/skill.svg ${UI_IMAGES} app/icons/yanami-installer.png app/icons/yanami-installing.png app/icons/yanami-installer-error.png app/qml/qmldir app/theme-prompt.txt app/character-defaults.json app/provider-presets.json NO_CACHEGEN)
 include(GNUInstallDirs)
 set(CMAKE_INSTALL_BINDIR ".")
 install(TARGETS UmekoCpp BUNDLE DESTINATION . COMPONENT Runtime RUNTIME DESTINATION . COMPONENT Runtime)

@@ -12,7 +12,10 @@ import {createGunzip, createInflateRaw, crc32} from 'node:zlib';
 import {Readable, Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {fileURLToPath} from 'node:url';
+import {spawn, spawnSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
+import {acquireUpdateLock, cleanupStartup, updateLockBusyMessage, updateLockPath} from './update-cleanup.mjs';
+import {migrateCppProfile} from './cpp-profile-migration.mjs';
 
 const MAX_ARCHIVE = 2 * 1024 ** 3, MAX_EXPANDED = 8 * 1024 ** 3;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -32,7 +35,16 @@ const readJSON = async file => JSON.parse(await fsp.readFile(file, 'utf8'));
 const writeJSON = (file, data) => fsp.writeFile(file, JSON.stringify(data), {mode: 0o600});
 export const platformKey = () => `${{win32:'windows',darwin:'macos',linux:'linux'}[process.platform]}-${process.arch === 'arm64' ? 'arm64' : 'x64'}`;
 
-function releaseURL(url, repo, tag) {
+function releaseURL(url, repo, tag, allowedOrigin = '') {
+  if (allowedOrigin) {
+    if (typeof url !== 'string') throw Error('更新包地址无效');
+    let parsed;
+    try { parsed = new URL(url); } catch { throw Error('更新包地址无效'); }
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.origin !== allowedOrigin || parsed.username || parsed.password || parsed.hash) {
+      throw Error('更新包地址无效');
+    }
+    return url;
+  }
   const prefix = `https://github.com/umeiko/${repo}/releases/download/${encodeURIComponent(tag)}/`;
   if (typeof url !== 'string' || !url.startsWith(prefix) || new URL(url).hash) throw Error('更新包地址无效');
   return url;
@@ -74,8 +86,8 @@ function certificateMessage(error) {
   if (error.code === 'CERT_REVOKED') return '更新服务器证书已被撤销，请联系网络管理员';
   return '无法验证更新服务器证书（已使用系统信任证书），请将内网根证书安装到系统受信任的根证书颁发机构后重试';
 }
-async function proxyTunnel(proxy, target, signal, timeout, ca) {
-  const port=Number(target.port || 443), hostname=target.hostname.replace(/^\[|\]$/g,'');
+export async function proxyTunnel(proxy, target, signal, timeout, ca) {
+  const port=Number(target.port || (target.protocol === 'http:' ? 80 : 443)), hostname=target.hostname.replace(/^\[|\]$/g,'');
   if (proxy.protocol==='http:' || proxy.protocol==='https:') {
     return new Promise((resolve,reject)=>{
       const headers={Host:`${target.hostname}:${port}`};
@@ -85,7 +97,14 @@ async function proxyTunnel(proxy, target, signal, timeout, ca) {
       connect.on('error',e=>{clearTimeout(timer);reject(e);});
       connect.on('connect',(res,socket,head)=>{
         clearTimeout(timer);
-        if(res.statusCode!==200){socket.destroy();reject(Object.assign(Error(`系统代理返回 HTTP ${res.statusCode}`),{code:'PROXY',proxyStatus:res.statusCode,retryable:false}));return;}
+        if(res.statusCode!==200){
+          socket.destroy();
+          const authSchemes = [...new Set(Array.from(String(res.headers['proxy-authenticate'] || '')
+            .matchAll(/(?:^|,)\s*(Basic|Digest|Negotiate|NTLM)\b/gi), match => match[1].toLowerCase()))];
+          reject(Object.assign(Error(`系统代理返回 HTTP ${res.statusCode}`),
+            {code:'PROXY',proxyStatus:res.statusCode,authSchemes,retryable:false}));
+          return;
+        }
         if(head.length)socket.unshift(head);
         resolve(socket);
       });
@@ -125,28 +144,63 @@ async function proxyTunnel(proxy, target, signal, timeout, ca) {
 }
 async function requestOnRoute(url, options, redirects = 0) {
   const parsed=new URL(url);
-  if(parsed.protocol!=='https:' || parsed.username || parsed.password || redirects>6)throw Error('下载重定向无效');
+  const allowHttp = options.allowHttp === true;
+  const schemeOk = parsed.protocol === 'https:' || (allowHttp && parsed.protocol === 'http:');
+  if(!schemeOk || parsed.username || parsed.password || redirects>6)throw Error('下载重定向无效');
+  if(options.initialProtocol === 'https:' && parsed.protocol !== 'https:')throw Error('下载重定向无效');
+  const nextOptions = options.initialProtocol ? options : {...options, initialProtocol: parsed.protocol};
   const address=options.proxy;
   const ca = options.ca ?? (trustedCertificates ??= updateCertificates());
   const timeout = options.connectTimeout ?? 20000;
   let agent=false;
+  const isHttps = parsed.protocol === 'https:';
   if(address){
     const proxy=new URL(address);
-    agent=new https.Agent({keepAlive:false});
-    agent.createConnection=(opts,callback)=>{
-      proxyTunnel(proxy,parsed,options.signal,timeout,ca).then(socket=>{
-        if(options.signal?.aborted){socket.destroy();callback(Object.assign(Error('下载已暂停'),{code:'ABORT_ERR'}));return;}
-        const secure=tls.connect({...opts,socket,ca,rejectUnauthorized:true,servername:net.isIP(parsed.hostname)?undefined:parsed.hostname});
-        callback(null,secure);
-      },callback);
-    };
+    if (isHttps) {
+      agent=new https.Agent({keepAlive:false});
+      agent.createConnection=(opts,callback)=>{
+        proxyTunnel(proxy,parsed,options.signal,timeout,ca).then(socket=>{
+          if(options.signal?.aborted){socket.destroy();callback(Object.assign(Error('下载已暂停'),{code:'ABORT_ERR'}));return;}
+          const secure=tls.connect({...opts,socket,ca,rejectUnauthorized:true,servername:net.isIP(parsed.hostname)?undefined:parsed.hostname});
+          callback(null,secure);
+        },callback);
+      };
+    } else if (proxy.protocol === 'socks5:' || proxy.protocol === 'socks5h:') {
+      agent=new http.Agent({keepAlive:false});
+      agent.createConnection=(opts,callback)=>{
+        proxyTunnel(proxy,parsed,options.signal,timeout,ca).then(socket=>{
+          if(options.signal?.aborted){socket.destroy();callback(Object.assign(Error('下载已暂停'),{code:'ABORT_ERR'}));return;}
+          callback(null,socket);
+        },callback);
+      };
+    } else if (proxy.protocol === 'http:' || proxy.protocol === 'https:') {
+      const headers = {'User-Agent':'Umeko-Updater','Accept-Encoding':'identity',Host:parsed.host,...options.headers};
+      if (proxy.username || proxy.password) headers['Proxy-Authorization']='Basic '+Buffer.from(decodeURIComponent(proxy.username)+':'+decodeURIComponent(proxy.password)).toString('base64');
+      return new Promise((resolve,reject)=>{
+        const transport = proxy.protocol === 'https:' ? https : http;
+        const req=transport.request({
+          hostname:proxy.hostname.replace(/^\[|\]$/g,''), port:Number(proxy.port || (proxy.protocol==='https:'?443:80)),
+          method:'GET', path:parsed.href, agent:false, ca, rejectUnauthorized:true, signal:options.signal, headers
+        },res=>{
+          clearTimeout(deadline);
+          if([301,302,303,307,308].includes(res.statusCode)){
+            res.resume();
+            try{requestOnRoute(new URL(res.headers.location,url).href,nextOptions,redirects+1).then(resolve,reject);}catch{reject(Error('下载重定向地址无效'));}
+          } else resolve(res);
+        });
+        const deadline=setTimeout(()=>req.destroy(Object.assign(Error('下载连接超时'),{code:'ETIMEDOUT'})),timeout);
+        req.setTimeout(60000,()=>req.destroy(Object.assign(Error('下载连接超时'),{code:'ETIMEDOUT'})));
+        req.on('error',error=>{clearTimeout(deadline);reject(error);});
+        req.end();
+      });
+    }
   }
   return new Promise((resolve,reject)=>{
-    const req=https.get(parsed,{agent,ca,rejectUnauthorized:true,signal:options.signal,headers:{'User-Agent':'Umeko-Updater','Accept-Encoding':'identity',...options.headers}},res=>{
+    const req=(isHttps ? https : http).get(parsed,{agent,...(isHttps ? {ca,rejectUnauthorized:true} : {}),signal:options.signal,headers:{'User-Agent':'Umeko-Updater','Accept-Encoding':'identity',...options.headers}},res=>{
       clearTimeout(deadline);
       if([301,302,303,307,308].includes(res.statusCode)){
         res.resume();
-        try{requestOnRoute(new URL(res.headers.location,url).href,options,redirects+1).then(resolve,reject);}catch{reject(Error('下载重定向地址无效'));}
+        try{requestOnRoute(new URL(res.headers.location,url).href,nextOptions,redirects+1).then(resolve,reject);}catch{reject(Error('下载重定向地址无效'));}
       } else resolve(res);
     });
     const deadline=setTimeout(()=>req.destroy(Object.assign(Error('下载连接超时'),{code:'ETIMEDOUT'})),timeout);
@@ -225,16 +279,19 @@ async function waitRetry(ms, signal) {
 // All I/O and hashing run in the updater process, away from the Qt GUI thread.
 export async function download(job, fetch = request, options = {}) {
   const network={};
-  if (fetch===request) fetch=(url,config)=>request(url,{...config,network,onRoute:(route,fallback)=>{
+  const allowedOrigin = typeof job.allowedOrigin === 'string' ? job.allowedOrigin : '';
+  const allowHttp = allowedOrigin.startsWith('http://');
+  const extraHeaders = job.headers && typeof job.headers === 'object' ? job.headers : {};
+  if (fetch===request) fetch=(url,config)=>request(url,{...config,allowHttp,headers:{...extraHeaders,...config?.headers},network,onRoute:(route,fallback)=>{
     if(fallback)status('downloading',route==='直连'?'系统代理连接失败，正在尝试直连…':'直连失败，正在尝试系统代理…',-1,{route});
   }});
   const a = job.asset || selectAsset(job.assets || [], job.repo, job.version);
   if (!a || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(a.name) || !Number.isSafeInteger(a.bytes) || a.bytes <= 0 || a.bytes > MAX_ARCHIVE) throw Error('更新包信息无效');
-  releaseURL(a.url, job.repo, job.version);
+  releaseURL(a.url, job.repo, job.version, allowedOrigin);
   const signal = options.signal;
   let sha = a.sha256;
   if (!/^[a-f0-9]{64}$/.test(sha || '')) {
-    releaseURL(a.checksumUrl, job.repo, job.version);
+    releaseURL(a.checksumUrl, job.repo, job.version, allowedOrigin);
     const res = await fetch(a.checksumUrl,{signal}); let raw = '';
     if (res.statusCode && res.statusCode !== 200) {res.destroy();throw Error('无法获取更新包校验信息');}
     for await (const chunk of res) {raw += chunk; if (raw.length > 4096) throw Error('校验文件过大');}
@@ -558,7 +615,11 @@ function insideDirectory(root, file) {
 }
 export async function prepare(job, jobFile) {
   const install = await fsp.realpath(job.installDir), executable = await fsp.realpath(job.executable);
-  if (!insideDirectory(install,executable) || !await exists(path.join(install,job.resourceRelative,'build-info.json'))) throw Error('仅打包版支持安装更新；源码版本请使用 Git 更新');
+  if (job.profileDir) {
+    const profile=await fsp.realpath(job.profileDir).catch(error=>{if(error.code==='ENOENT')return path.resolve(job.profileDir);throw error;});
+    if(profile===install || insideDirectory(install,profile))throw Error('用户数据位于安装目录内，不能自动替换程序');
+  }
+  if (!insideDirectory(install,executable) || !await exists(path.join(install,job.sourceResourceRelative ?? job.resourceRelative,'build-info.json'))) throw Error('仅打包版支持安装更新；源码版本请使用 Git 更新');
   if (path.dirname(install) === install || !/^[a-f0-9]{64}$/.test(job.sha256 || '')) throw Error('安装任务无效');
   // Copy the running app and libraries out of the destination before Windows locks them.
   const helper = path.join(await fsp.realpath(path.dirname(jobFile)),'installer-runtime' + (process.platform === 'darwin' ? '.app' : ''));
@@ -572,7 +633,83 @@ export async function prepare(job, jobFile) {
   status('prepared','独立安装器已准备就绪',1,{jobFile,helperExe});
 }
 
-async function renameRetry(source, target, {language, onBlocked} = {}) {
+// Capture the Windows process handle before announcing readiness to the parent.
+// The worker keeps that same handle through waiting and directory replacement.
+export async function windowsProcessGuard(job, jobFile) {
+  const executable = job.pythonGuard || job.helperExe || 'py';
+  const args = job.pythonGuard ? [fileURLToPath(new URL('../app/update_windows.py', import.meta.url))] :
+    job.helperExe ? ['--update-process-helper'] :
+    ['-3', fileURLToPath(new URL('../app/update_windows.py', import.meta.url))];
+  const child = spawn(executable, [...args, String(job.parentPid), job.installDir],
+    {windowsHide:true, cwd:path.dirname(jobFile), stdio:['pipe','pipe','pipe']});
+  const closed = new Promise(resolve => child.once('close',resolve));
+  let pending, stopped = false, timer, closing;
+  const lines = createInterface({input:child.stdout});
+  const failure = error => {
+    stopped = true;
+    if (pending) {const reject = pending.reject; pending = undefined; clearTimeout(timer); reject(error);}
+  };
+  child.on('error', failure);
+  child.stdin.on('error', failure);
+  // Native diagnostics go through the structured protocol, never raw paths.
+  child.stderr.resume();
+  child.on('exit', () => failure(Error('Windows process helper stopped unexpectedly')));
+  lines.on('line', line => {
+    try {
+      const value = JSON.parse(line);
+      if (value.state === 'error') {failure(Error(value.message)); return;}
+      if (pending) {const resolve = pending.resolve; pending = undefined; clearTimeout(timer); resolve(value);}
+    } catch (error) {failure(error);}
+  });
+  const response = timeout => new Promise((resolve,reject) => {
+    if (stopped) {reject(Error('Windows process helper is unavailable')); return;}
+    pending = {resolve,reject};
+    timer = setTimeout(() => failure(Error('Windows process helper did not respond')), timeout);
+  });
+  const request = (command, timeout = 30000, extra = {}) => {
+    const result = response(timeout + 1000);
+    child.stdin.write(JSON.stringify({command,timeout,...extra})+'\n');
+    return result;
+  };
+  const close = () => closing ??= (async () => {
+    clearTimeout(timer); lines.close(); child.stdin.end();
+    if (child.pid && child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
+  })();
+  try {
+    if ((await response(30000)).state !== 'ready') throw Error('Windows process helper was not ready');
+  } catch (error) {await close(); throw error;}
+  return {
+    async wait(timeout) {
+      const result = await request('wait', timeout);
+      if (!['exited','timeout'].includes(result.state)) throw Error('Invalid Windows process wait result');
+      return result.state === 'exited';
+    },
+    async blockers() {
+      const result = await request('blockers');
+      if (result.state !== 'blockers' || !Array.isArray(result.names)) throw Error('Invalid Windows process query result');
+      return [...new Set(result.names.filter(name => typeof name === 'string').map(name => path.win32.basename(name)))];
+    },
+    async stopBlockers({elevate = true, timeout = 65000} = {}) {
+      const result = await request('stop_blockers', timeout, {elevate: Boolean(elevate)});
+      if (result.state !== 'stopped') throw Error('Invalid Windows process stop result');
+      const normalize = list => [...new Set((Array.isArray(list) ? list : []).filter(name => typeof name === 'string').map(name => path.win32.basename(name)))];
+      return {
+        stopped: normalize(result.stopped),
+        denied: normalize(result.denied),
+        failed: normalize(result.failed),
+        remaining: normalize(result.remaining),
+        accessDenied: Boolean(result.accessDenied),
+        elevated: Boolean(result.elevated),
+        cancelled: Boolean(result.cancelled),
+        error: typeof result.error === 'string' ? result.error : '',
+      };
+    },
+    close,
+  };
+}
+
+export async function renameRetry(source, target, {guard, language, onBlocked} = {}) {
   for (let attempt = 0; ; attempt++) {
     try {await fsp.rename(source,target); return;}
     catch (error) {
@@ -581,23 +718,69 @@ async function renameRetry(source, target, {language, onBlocked} = {}) {
         await sleep(200);
         continue;
       }
-      if (!onBlocked) throw error;
-      error.message = language === 'en'
-        ? 'The installation folder is being used by another program. Close it and try again.'
-        : '安装目录正被其他程序使用，请关闭占用程序后重试。';
-      if (!await onBlocked(error)) throw error;
+      if (guard || onBlocked) {
+        const names = guard ? await guard.blockers().catch(() => []) : [];
+        error.blockers = names;
+        error.message = language === 'en' ? (names.length ?
+          `The installation folder is being used by: ${names.join(', ')}. Close them and try again.` :
+          'The installation folder is being used by another program. Close it and try again.') : (names.length ?
+          `安装目录正被这些程序使用：${names.join('、')}。请关闭它们后重试。` :
+          '安装目录正被其他程序使用，请关闭占用程序后重试。');
+      }
+      if (!await onBlocked?.(error, {guard, language})) throw error;
       attempt = -1;
     }
   }
 }
-async function waitForInstallRetry(error) {
+export async function waitForInstallRetry(error, {guard, language} = {}) {
+  const canStopBlockers = Boolean(guard && typeof guard.stopBlockers === 'function');
+  const english = language === 'en';
+  const emitBlocked = (message, blockers = error.blockers || []) =>
+    status('blocked', message, -1, {canStopBlockers, blockers});
   const input = createInterface({input:process.stdin});
   try {
-    status('blocked',error.message);
-    for await (const line of input) {
-      if (line !== 'retry') continue;
-      status('installing','正在安装新版本…',0.9);
-      return true;
+    emitBlocked(error.message);
+    for await (const rawLine of input) {
+      const line = rawLine.trim();
+      if (line === 'retry') {
+        status('installing', english ? 'Installing update…' : '正在安装新版本…', 0.9);
+        return true;
+      }
+      if (line === 'stop-blockers' && canStopBlockers) {
+        status('stopping', english ? 'Stopping programs using the installation folder…' : '正在停止占用安装目录的程序…', -1);
+        let result;
+        try {
+          result = await guard.stopBlockers({elevate: true});
+        } catch (stopError) {
+          emitBlocked(english
+            ? `Could not stop those programs (${stopError.message}). Close them manually and try again.`
+            : `未能停止占用程序（${stopError.message}）。请手动关闭后重试。`);
+          continue;
+        }
+        if (result.error) {
+          emitBlocked(english
+            ? `Could not stop those programs (${result.error}). Close them manually and try again.`
+            : `未能停止占用程序（${result.error}）。请手动关闭后重试。`, result.remaining);
+          continue;
+        }
+        if (result.cancelled) {
+          const names = result.remaining.length ? result.remaining : (error.blockers || []);
+          emitBlocked(english
+            ? (names.length ? `Administrator permission was cancelled. Close ${names.join(', ')} manually and try again.`
+                            : 'Administrator permission was cancelled. Close the programs manually and try again.')
+            : (names.length ? `已取消管理员授权。请手动关闭 ${names.join('、')} 后重试，或再次点击「停止这些程序」。`
+                            : '已取消管理员授权。请手动关闭占用程序后重试，或再次点击「停止这些程序」。'), names);
+          continue;
+        }
+        if (result.remaining.length) {
+          emitBlocked(english
+            ? `Still unable to stop: ${result.remaining.join(', ')}. Close them manually and try again.`
+            : `仍无法停止这些程序：${result.remaining.join('、')}。请手动关闭它们后重试。`, result.remaining);
+          continue;
+        }
+        status('installing', english ? 'Installing update…' : '正在安装新版本…', 0.9);
+        return true;
+      }
     }
     return false;
   } finally {
@@ -605,12 +788,24 @@ async function waitForInstallRetry(error) {
   }
 }
 
-export async function install(job, jobFile, {onBlocked} = {}) {
+export async function install(job, jobFile, options = {}) {
+  const guard = options.guard || (process.platform === 'win32' ? await windowsProcessGuard(job,jobFile) : undefined);
+  if (job.cppMigration && guard && !job.pythonGuard) delete guard.stopBlockers;
+  try {await installWithGuard(job,jobFile,guard,options.onBlocked,options.lockWait ?? 25000);}
+  finally {await guard?.close();}
+}
+async function installWithGuard(job, jobFile, guard, onBlocked, lockWait) {
   // The UI creates this marker only after it has loaded successfully. The parent
   // quits only after seeing it, so a failed helper launch never closes the app.
   status('waiting','正在等待主程序与所有 agent 退出…');
   const until = Date.now() + 120000;
-  while (true) {
+  if (guard) {
+    if (await exists(jobFile+'.cancel')) throw Error('安装已取消，未修改现有版本。');
+    if (!await guard.wait(Math.max(0,until-Date.now()))) throw Error(job.language === 'en' ?
+      'The previous version has not fully exited. Restart your computer before updating again.' :
+      '旧版本进程没有完全退出，请重启电脑后再更新。');
+    if (await exists(jobFile+'.cancel')) throw Error('安装已取消，未修改现有版本。');
+  } else while (true) {
     if (await exists(jobFile+'.cancel')) throw Error('安装已取消，未修改现有版本。');
     try {process.kill(job.parentPid,0);} catch (error) {if (error.code === 'ESRCH') break; throw error;}
     if (Date.now() > until) throw Error('主程序尚未退出，未修改安装文件。请关闭其他窗口后重试。');
@@ -618,16 +813,21 @@ export async function install(job, jobFile, {onBlocked} = {}) {
   }
   if (!await exists(jobFile+'.commit')) throw Error('主程序未确认安装交接，未修改现有版本。');
   const installDir = await fsp.realpath(job.installDir);
-  const lock = path.join(path.dirname(installDir),'.'+path.basename(installDir)+'.update-lock');
-  await fsp.mkdir(lock); // one installer per destination
+  // One installer per destination. A startup cleanup killed with the old
+  // version can still be releasing it, and a dead holder's lock is reclaimed.
+  const {held} = await acquireUpdateLock(updateLockPath(installDir),'install',{wait:lockWait,
+    onWait:()=>status('waiting',job.language === 'en' ? 'Waiting for the previous version to finish cleaning up…' : '正在等待旧版本完成清理…')});
+  if (!held) throw Error(updateLockBusyMessage(job.language));
   let stage, backup, outcome, moved = false, activated = false;
+  const renameOptions = {guard,language:job.language};
   try {
     stage = await fsp.mkdtemp(path.join(path.dirname(installDir),'.umeko-stage-'));
+    await writeJSON(jobFile,{...job,stage});
     status('verifying','安装前再次校验 SHA-256…',0.05);
     if (await digest(job.archive) !== job.sha256) throw Error('安装包已改变，SHA-256 校验失败');
     const archiveName = job.archiveName || path.basename(job.archive);
     if (archiveName.endsWith('.zip')) await extractZip(job.archive,stage);
-    else if (archiveName.endsWith('.tar.gz')) await extractTar(job.archive,stage);
+    else if (/\.tar(?:-\d+)?\.gz$/.test(archiveName)) await extractTar(job.archive,stage);
     else throw Error('不支持的更新包格式');
     const payload = path.join(stage,job.payloadRelative), resource = path.join(payload,job.resourceRelative);
     const info = await readJSON(path.join(resource,'build-info.json'));
@@ -635,54 +835,72 @@ export async function install(job, jobFile, {onBlocked} = {}) {
     if (job.edition && info.edition !== job.edition) throw Error('安装包版本类型不匹配');
     const arch = {AMD64:'x64',x86_64:'x64',aarch64:'arm64',arm64:'arm64',x64:'x64'}[info.architecture];
     if (arch !== process.arch || info.system !== {win32:'Windows',darwin:'Darwin',linux:'Linux'}[process.platform]) throw Error('安装包系统或架构不匹配');
-    const relativeExe = path.relative(installDir,await fsp.realpath(job.executable));
+    const relativeExe = job.cppMigration
+      ? {win32:'Umeko.exe',darwin:'Contents/MacOS/Umeko',linux:'Umeko'}[process.platform]
+      : path.relative(installDir,await fsp.realpath(job.executable));
     const realPayload = await fsp.realpath(payload);
     for (const required of [relativeExe, path.join(job.resourceRelative,'runtime/update-engine.mjs'),path.join(job.resourceRelative,'runtime/node',process.platform==='win32'?'node.exe':'bin/node')]) {
       const file = path.join(payload,required);
       if (!insideDirectory(payload,file) || !(await fsp.stat(file)).isFile() || !insideDirectory(realPayload,await fsp.realpath(file))) throw Error('更新包缺少必要运行文件');
     }
+    if (process.platform === 'darwin' && payload.endsWith('.app')) {
+      const signature = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', payload], {timeout:45000});
+      if (signature.status !== 0) throw Error('解包后的 macOS 应用签名校验失败，已保留当前版本。');
+    }
+    if (job.cppMigration) {
+      status('copying','正在迁移聊天记录和设置…',0.8);
+      await migrateCppProfile(job.profileDir,job.targetProfileDir,installDir);
+    }
     backup = installDir + '.previous-' + randomUUID();
     status('installing','正在安装新版本…',0.9);
     // Wait for a manual retry only while the old installation is still intact.
-    await renameRetry(installDir,backup,{language:job.language,onBlocked}); moved = true;
-    try {await renameRetry(payload,installDir); activated = true;}
-    catch (error) {await renameRetry(backup,installDir); moved = false; throw error;}
-    await writeJSON(jobFile + '.result',{backup,installDir,version:job.version});
+    await renameRetry(installDir,backup,{...renameOptions,onBlocked}); moved = true;
+    try {await renameRetry(payload,installDir,renameOptions); activated = true;}
+    catch (error) {await renameRetry(backup,installDir,renameOptions); moved = false; throw error;}
+    await writeJSON(jobFile + '.result',{backup,stage,installDir,version:job.version});
     outcome = {backup};
   } catch (error) {
     if (moved && !activated && !await exists(installDir)) {
-      try {await renameRetry(backup,installDir);} catch (restore) {throw Error(`${error.message}；自动恢复失败，旧版本保存在 ${backup}：${restore.message}`);}
+      try {await renameRetry(backup,installDir,renameOptions);} catch (restore) {throw Error(`${error.message}；自动恢复失败，旧版本保存在 ${backup}：${restore.message}`);}
     }
     throw error;
-  } finally {if (stage) await fsp.rm(stage,{recursive:true,force:true}).catch(()=>{}); await fsp.rmdir(lock).catch(()=>{});}
-  status('complete','安装完成，点击确定启动新版本。',1,outcome);
+  } finally {if (stage) await fsp.rm(stage,{recursive:true,force:true}).catch(()=>{}); await held.release().catch(()=>{});}
+  status('complete',job.language === 'en' ? 'Installation complete.' : '安装完成。',1,outcome);
 }
 
 async function cleanup(job, jobFile) {
-  const ready = await readJSON(jobFile + '.ready'), until = Date.now() + 120000;
-  while (true) {
-    try {process.kill(ready.pid,0);} catch (error) {if (error.code === 'ESRCH') break; throw error;}
-    if (Date.now() > until) return;
-    await sleep(250);
-  }
-  const cache = path.dirname(jobFile);
-  if (path.resolve(job.cache) !== cache || !await exists(jobFile+'.result') ||
-    path.resolve(job.installDir).startsWith(cache + path.sep)) return;
-  await fsp.rm(cache,{recursive:true,force:true,maxRetries:10,retryDelay:300});
+  // Older installers still invoke this command. A successful OS spawn alone
+  // does not confirm that the new application's UI can start.
+  if(!await exists(jobFile+'.started') || !await exists(jobFile+'.result'))return;
+  const context=await readJSON(jobFile+'.started');
+  const cache=await fsp.realpath(path.dirname(jobFile));
+  if(await fsp.realpath(job.cache)!==cache || await fsp.realpath(context.updatesDir)!==path.dirname(cache))return;
+  await cleanupStartup(context);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   try {
     const [mode, jobFile, flag] = process.argv.slice(2);
     if(mode==='metadata') {
-      if(!/^https:\/\/api\.github\.com\/repos\/umeiko\/umeko-desktop(?:-cpp)?\/releases\/(latest|tags\/v[0-9A-Za-z.-]+)$/.test(jobFile))throw Error('版本检查地址无效');
-      const response=await request(jobFile), chunks=[];let size=0;
+      const isCustom = flag === '--custom';
+      let allowHttp = false;
+      if (isCustom) {
+        let parsed;
+        try { parsed = new URL(jobFile); } catch { throw Error('版本检查地址无效'); }
+        if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password || parsed.hash) {
+          throw Error('版本检查地址无效');
+        }
+        allowHttp = parsed.protocol === 'http:';
+      } else if(!/^https:\/\/api\.github\.com\/repos\/umeiko\/umeko-desktop(?:-cpp)?\/releases\/(latest|tags\/v[0-9A-Za-z.-]+)$/.test(jobFile)) {
+        throw Error('版本检查地址无效');
+      }
+      const response=await request(jobFile, {allowHttp}), chunks=[];let size=0;
       for await(const chunk of response){size+=chunk.length;if(size>2*1024*1024){response.destroy();throw Error('版本信息过大');}chunks.push(chunk);}
       emit({code:response.statusCode,body:Buffer.concat(chunks).toString('utf8')});
       process.exitCode=0;
     } else {
     const job = await readJSON(jobFile);
-    if (mode !== 'cleanup') logFile = jobFile + '.log';
+    if (!['cleanup','cleanup-startup'].includes(mode)) logFile = jobFile + '.log';
     if (mode === 'download') {
       const controller=new AbortController();
       const pause=()=>controller.abort();
@@ -694,7 +912,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     }
     else if (mode === 'prepare') await prepare(job,jobFile);
     else if (mode === 'install') await install(job,jobFile,{onBlocked:flag==='--interactive' ? waitForInstallRetry : undefined});
+    else if (mode === 'delete-installed-archive') {
+      if (!job.cppMigration || !await exists(jobFile+'.result')) throw Error('No completed migration');
+      const info = await fsp.lstat(job.archive);
+      if (!info.isFile() || path.basename(job.archive) !== job.archiveName ||
+          !/^[a-f0-9]{64}$/.test(job.sha256) || await digest(job.archive) !== job.sha256) throw Error('The downloaded package changed');
+      const after = await fsp.lstat(job.archive);
+      if (after.ino !== info.ino || after.mtimeMs !== info.mtimeMs || after.size !== info.size)
+        throw Error('The downloaded package changed');
+      await fsp.unlink(job.archive);
+    }
     else if (mode === 'cleanup') await cleanup(job,jobFile);
+    else if (mode === 'cleanup-startup') await cleanupStartup(job);
     else throw Error('未知更新操作');
     }
   } catch (error) {const detail=error.downloadState || {};status(error.code==='PAUSED'?'paused':'error',detail.message || error.message,detail.progress ?? -1,detail);process.exitCode=error.code==='PAUSED'?0:1;}

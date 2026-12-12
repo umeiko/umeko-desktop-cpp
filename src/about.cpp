@@ -9,7 +9,6 @@ AppAbout::AppAbout(Backend *backend, QNetworkAccessManager *transport)
       network(transport ? transport : new QNetworkAccessManager(this)),
       m_automatic(this) {
   auto build = U::readJson(b->root + "/build-info.json", QVariantMap{}).toMap();
-  m_minimal = build.contains("bundlePython") && !build["bundlePython"].toBool();
   m_automatic.setInterval(6 * 60 * 60 * 1000);
   connect(&m_automatic, &QTimer::timeout, this, &AppAbout::checkUpdates);
   m_info = {{"name", "Umeko-Desktop"},
@@ -33,7 +32,7 @@ void AppAbout::openAuthor() {
 }
 void AppAbout::openReleases() {
   QDesktopServices::openUrl(
-      QUrl(m_release.value("url", m_info["projectUrl"].toString() + "/releases")
+      QUrl(m_release.value("url", QStringLiteral("https://github.com/umeiko/umeko-desktop/releases"))
                .toString()));
 }
 void AppAbout::copyInfo() {
@@ -52,7 +51,7 @@ void AppAbout::checkUpdates() {
     m_release = {{"state", "checking"},
                  {"message", "正在检查 GitHub 最新正式版本…"}};
   emit changed();
-  const QUrl url("https://api.github.com/repos/umeiko/umeko-desktop-cpp/releases/latest");
+  const QUrl url("https://api.github.com/repos/umeiko/umeko-desktop/releases/latest");
   auto watcher = new QFutureWatcher<QString>(this);
   connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, url] {
     m_updateProxy = watcher->result(); watcher->deleteLater();
@@ -67,19 +66,19 @@ void AppAbout::startAutomaticChecks() {
   m_automatic.start();
   QTimer::singleShot(5000, this, &AppAbout::checkUpdates);
 }
-void AppAbout::readRelease(QUrl url, bool minimalChannel) {
+void AppAbout::readRelease(QUrl url) {
   if (m_updateProxy.startsWith("https:")) {
     auto process = new QProcess(this);
     auto environment = U::environment(); environment.insert("UMEKO_UPDATE_PROXY", m_updateProxy);
     process->setProcessEnvironment(environment); U::hideConsole(process);
     auto done = std::make_shared<bool>(false);
-    connect(process, &QProcess::errorOccurred, this, [this,process,done,minimalChannel](QProcess::ProcessError error) {
-      if (error == QProcess::FailedToStart && !*done) { *done = true; releaseResult({},0,minimalChannel); process->deleteLater(); }
+    connect(process, &QProcess::errorOccurred, this, [this,process,done](QProcess::ProcessError error) {
+      if (error == QProcess::FailedToStart && !*done) { *done = true; releaseResult({},0); process->deleteLater(); }
     });
-    connect(process, &QProcess::finished, this, [this,process,done,minimalChannel](int,QProcess::ExitStatus) {
+    connect(process, &QProcess::finished, this, [this,process,done](int,QProcess::ExitStatus) {
       if (!*done) {
         *done = true; const auto value = QJsonDocument::fromJson(process->readAllStandardOutput().trimmed()).object();
-        releaseResult(value["body"].toString().toUtf8(), value["code"].toInt(), minimalChannel);
+        releaseResult(value["body"].toString().toUtf8(), value["code"].toInt());
         if (value["state"] == "error" && m_release["state"] == "error") {
           m_release["message"] = value["message"].toString(); emit changed();
         }
@@ -97,68 +96,44 @@ void AppAbout::readRelease(QUrl url, bool minimalChannel) {
   auto reply = network->get(request);
   auto certificateFailure = std::make_shared<bool>(false);
   connect(reply, &QNetworkReply::sslErrors, this, [certificateFailure](const QList<QSslError> &errors) { *certificateFailure = !errors.isEmpty(); });
-  connect(reply, &QNetworkReply::finished, this, [this, reply, minimalChannel, url, certificateFailure] {
+  connect(reply, &QNetworkReply::finished, this, [this, reply, url, certificateFailure] {
     const auto raw = reply->readAll();
     const auto code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     reply->deleteLater();
     if (code == 0 && !m_updateProxy.isEmpty()) {
       m_updateProxy.clear(); network->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
-      readRelease(url, minimalChannel); return;
+      readRelease(url); return;
     }
-    releaseResult(raw, code, minimalChannel);
+    releaseResult(raw, code);
     if (*certificateFailure && m_release["state"] == "error") {
       m_release["message"] = "无法验证更新服务器证书，请检查系统时间，并确认内网根证书已安装到系统受信任的根证书颁发机构。";
       emit changed();
     }
   });
 }
-void AppAbout::releaseResult(const QByteArray &raw, int code, bool minimalChannel) {
+void AppAbout::releaseResult(const QByteArray &raw, int code) {
     m_busy = false;
     m_checked = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm");
     const auto previous = m_release;
     if (code == 404)
       m_release = {{"state", "none"},
                    {"message", "项目尚未发布正式版本"},
-                   {"url", m_info["projectUrl"].toString() + "/releases"}};
+                   {"url", QStringLiteral("https://github.com/umeiko/umeko-desktop/releases")}};
     else if (code != 200 || raw.size() > 1024 * 1024)
       m_release = {{"state", "error"},
                    {"message", "检查失败，请检查网络或稍后重试"}};
     else {
       auto release = QJsonDocument::fromJson(raw).object();
       auto tag = release["tag_name"].toString();
-      auto match = QRegularExpression(
-                       minimalChannel ? "^v?(\\d+)\\.(\\d+)\\.(\\d+)-minimal$"
-                                      : "^v?(\\d+)\\.(\\d+)\\.(\\d+)$")
-                       .match(tag);
-      if (!match.hasMatch() || release["draft"].toBool() ||
-          (!minimalChannel && release["prerelease"].toBool()))
+      const bool stable = QRegularExpression(R"(^v?\d+\.\d+\.\d+$)").match(tag).hasMatch()
+                          && !release["draft"].toBool() && !release["prerelease"].toBool();
+      if (!stable)
         m_release = {{"state", "error"}, {"message", "发布版本信息无效"}};
       else {
-        auto remote = QVersionNumber::fromString(
-                 tag.startsWith('v') ? tag.mid(1) : tag),
-             current = QVersionNumber::fromString(UMEKO_VERSION);
-        int compare = QVersionNumber::compare(remote, current);
-        if (compare > 0 && m_minimal && !minimalChannel) {
-          m_busy = true;
-          readRelease(QUrl("https://api.github.com/repos/umeiko/"
-                           "umeko-desktop-cpp/releases/tags/" +
-                           tag + "-minimal"),
-                      true);
-          return;
-        }
-        auto url = release["html_url"].toString();
-        if (!url.startsWith(
-                "https://github.com/umeiko/umeko-desktop-cpp/releases/"))
-          url = m_info["projectUrl"].toString() + "/releases";
-        m_release = {{"state", compare > 0    ? "available"
-                               : compare == 0 ? "current"
-                                              : "ahead"},
-                     {"message", compare > 0    ? "新版本 " + tag + " 可下载"
-                                 : compare == 0 ? "当前已是最新正式版本"
-                                                : "当前构建比正式版更新"},
-                     {"version", tag},
-                     {"notes", release["body"].toString()},
-                     {"url", url}};
+        const auto releases = QStringLiteral("https://github.com/umeiko/umeko-desktop/releases");
+        m_release = {{"state", "available"}, {"message", "可迁移到 Python 版 " + tag},
+                     {"version", tag}, {"notes", release["body"].toString()},
+                     {"url", releases + "/tag/" + tag}};
         QString family;
 #ifdef Q_OS_WIN
         family = "windows";
@@ -171,32 +146,41 @@ void AppAbout::releaseResult(const QByteArray &raw, int code, bool minimalChanne
         const auto target = family + (cpu == "arm64"    ? "-arm64"
                                       : cpu == "x86_64" ? "-x64"
                                                         : "-unsupported");
-        const auto name = "UmekoCpp-" +
-                          (tag.startsWith('v') ? tag : "v" + tag) + "-" +
-                          target + (family == "linux" ? ".tar.gz" : ".zip");
+        const auto prefix = "Umeko-" + (tag.startsWith('v') ? tag.mid(1) : tag) + "-" + target + "-";
+        const auto suffix = family == "linux" ? ".tar.gz" : ".zip";
+        const QRegularExpression archive("^" + QRegularExpression::escape(prefix) +
+                                         "[0-9a-f]{7,40}" + QRegularExpression::escape(suffix) + "$");
+        const auto downloadBase = releases + "/download/" + tag + "/";
+        const auto assets = release["assets"].toArray();
         QVariantMap asset;
         int matches = 0;
-        for (auto item : release["assets"].toArray()) {
-          auto candidate = item.toObject();
-          const auto downloadUrl = m_info["projectUrl"].toString() +
-                                   "/releases/download/" + tag + "/" + name;
+        for (const auto &item : assets) {
+          const auto candidate = item.toObject();
+          const auto name = candidate["name"].toString();
+          if (!archive.match(name).hasMatch()) continue;
+          ++matches;
+          const auto url = downloadBase + name;
           const auto size = candidate["size"].toVariant().toLongLong();
+          if (candidate["browser_download_url"] != url || size <= 0 || size > 2LL * 1024 * 1024 * 1024) continue;
           const auto digest = candidate["digest"].toString();
-          if (candidate["name"] == name &&
-              candidate["browser_download_url"] == downloadUrl && size > 0 &&
-              size <= 2LL * 1024 * 1024 * 1024 &&
-              QRegularExpression("^sha256:[a-f0-9]{64}$")
-                  .match(digest)
-                  .hasMatch()) {
-            asset = {{"name", name},
-                     {"url", downloadUrl},
-                     {"sha256", digest.mid(7)},
-                     {"size", size}};
-            ++matches;
+          QString checksum;
+          for (const auto &item : assets) {
+            const auto sidecar = item.toObject();
+            if (sidecar["name"] == name + ".sha256" && sidecar["browser_download_url"] == url + ".sha256")
+              checksum = url + ".sha256";
           }
+          const auto sha = QRegularExpression("^sha256:[a-fA-F0-9]{64}$").match(digest).hasMatch()
+                               ? digest.mid(7).toLower() : QString{};
+          if (!sha.isEmpty() || !checksum.isEmpty())
+            asset = {{"name", name}, {"url", url}, {"sha256", sha}, {"checksumUrl", checksum}, {"size", size}};
         }
-        if (matches == 1)
+        if (matches == 1 && !asset.isEmpty())
           m_release["asset"] = asset;
+        else {
+          asset.clear();
+          m_release["state"] = "unsupported";
+          m_release["message"] = "Python 版暂无适用于此系统和架构的安装包";
+        }
         if (previous["asset"].toMap()["name"] != asset["name"])
           m_download.clear();
       }
@@ -244,9 +228,9 @@ void AppAbout::downloadUpdate() {
     m_download = {{"state","error"},{"message","无法保存更新包，请检查下载目录权限"}}; emit changed(); return;
   }
   m_downloadAsset = asset; m_downloadVersion = m_release["version"].toString();
-  const auto file = jobs + "/" + asset["sha256"].toString() + ".json";
-  const QVariantMap job{{"repo","umeko-desktop-cpp"},{"version",m_downloadVersion},{"cache",directory},
-    {"asset",QVariantMap{{"name",name},{"url",asset["url"]},{"sha256",asset["sha256"]},{"bytes",asset["size"]}}}};
+  const auto file = jobs + "/" + U::sha(name.toUtf8()) + ".json";
+  const QVariantMap job{{"repo","umeko-desktop"},{"version",m_downloadVersion},{"cache",directory},
+    {"asset",QVariantMap{{"name",name},{"url",asset["url"]},{"sha256",asset["sha256"]},{"checksumUrl",asset["checksumUrl"]},{"bytes",asset["size"]}}}};
   if (!U::writeJson(file, job)) {
     m_download = {{"state","error"},{"message","无法保存下载任务"}}; emit changed(); return;
   }

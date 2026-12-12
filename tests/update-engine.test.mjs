@@ -11,6 +11,7 @@ import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 import {selectAsset, download, install, prepare, platformKey, safeName} from '../runtime/update-engine.mjs';
+import {migrateCppProfile} from '../runtime/cpp-profile-migration.mjs';
 
 const sha = b => createHash('sha256').update(b).digest('hex');
 const repo = 'umeko-desktop-cpp', version = 'v0.3.0';
@@ -18,6 +19,61 @@ const url = name => `https://github.com/umeiko/${repo}/releases/download/${versi
 const exe = process.platform === 'win32' ? 'UmekoCpp.exe' : 'UmekoCpp';
 const system = {linux:'Linux',darwin:'Darwin',win32:'Windows'}[process.platform];
 const info = {version:'0.3.0',system,architecture:process.arch};
+
+test('native profile migration retains both editions’ chats, compatible settings and original files', async t => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(),'umeko-profile-upgrade-'));
+  t.after(() => fs.rm(base,{recursive:true,force:true}));
+  const cpp = path.join(base,'cpp'), python = path.join(base,'python'), installed = path.join(base,'install');
+  const nativePi = path.join(cpp,'pi','sessions','native'), pythonPi = path.join(python,'pi','sessions','existing');
+  const dsh = path.join(cpp,'dsh','transcripts');
+  for (const directory of [nativePi,pythonPi,installed,dsh]) await fs.mkdir(directory,{recursive:true});
+  const files = ['same','branch'].map(id => path.join(nativePi,id+'.jsonl'));
+  const workspace = path.join(base,'workspace');
+  const body = '{"type":"message","id":"01","message":{"role":"user","content":"用户的原始消息"}}\n';
+  const nativeTranscript = id => ({type:'session',version:3,id,cwd:workspace});
+  const transcript = (header, rest = body) => JSON.stringify(header)+'\n'+rest;
+  await fs.writeFile(files[0],transcript(nativeTranscript('same')));
+  const alias = path.join(base,'native-alias');
+  await fs.symlink(nativePi,alias,process.platform === 'win32' ? 'junction' : 'dir');
+  await fs.writeFile(files[1],transcript({...nativeTranscript('branch'),parentSession:path.join(alias,'same.jsonl')}));
+  await fs.writeFile(path.join(dsh,'dsh-1.json'),'{"messages":[]}');
+  const pythonFile = path.join(pythonPi,'same.jsonl');
+  await fs.writeFile(pythonFile,transcript(nativeTranscript('same'),'{"existing":true}\n'));
+  const source = {theme:'dark',ui:{language:'zh',fontScale:1.2},selectedProvider:'configured',
+    providers:[{id:'configured',name:'Provider',baseUrl:'https://example.com',api:'openai',key:'native-secret',
+      models:[{upstream:'model',alias:'Model'}]}],
+    projects:[{id:'native-project',name:'Native project',path:workspace}],sessionMeta:{same:{archived:true}}};
+  await fs.writeFile(path.join(cpp,'settings.json'),JSON.stringify(source));
+  await fs.writeFile(path.join(python,'settings.json'),JSON.stringify({theme:'white',ui:{language:'en'},
+    providers:[{id:'python-only',key:'existing-protected-key'}]}));
+  await fs.writeFile(path.join(cpp,'sessions.json'),JSON.stringify([
+    {id:'same',file:files[0],workspace,title:'Native conversation'},{id:'branch',file:files[1],workspace,title:'Branch'},
+    {id:'dsh-1',backend:'dsh',workspace,title:'Legacy ACP'}]));
+  await fs.writeFile(path.join(python,'sessions.json'),JSON.stringify([{id:'same',file:pythonFile,title:'Python conversation'}]));
+
+  await migrateCppProfile(cpp,python,installed);
+  await migrateCppProfile(cpp,python,installed);
+  const settings = JSON.parse(await fs.readFile(path.join(python,'settings.json')));
+  const sessions = JSON.parse(await fs.readFile(path.join(python,'sessions.json')));
+  assert.equal(settings.theme,'white');
+  assert.deepEqual(settings.ui,{language:'en',fontScale:1.2});
+  assert.equal(settings.providers.find(row => row.id === 'configured').key,'');
+  assert.equal(settings.providers.find(row => row.id === 'python-only').key,'existing-protected-key');
+  assert.equal(settings.projects[0].path,workspace);
+  assert.equal(sessions.length,4);
+  assert.equal(sessions.find(row => row.id === 'same').file,pythonFile);
+  const migrated = sessions.find(row => row.title === 'Native conversation');
+  const branch = sessions.find(row => row.id === 'branch');
+  const [head,...lines] = (await fs.readFile(migrated.file,'utf8')).split('\n');
+  assert.equal(JSON.parse(head).id,migrated.id);
+  assert.equal(lines.join('\n'),body);
+  assert.equal(settings.sessionMeta[migrated.id].archived,true);
+  assert.equal(JSON.parse((await fs.readFile(branch.file,'utf8')).split('\n')[0]).parentSession,migrated.file);
+  assert.equal(sessions.find(row => row.id === 'dsh-1').backend,'dsh');
+  assert.deepEqual(JSON.parse(await fs.readFile(sessions.find(row => row.id === 'dsh-1').file)),{messages:[]});
+  assert.equal(await fs.readFile(files[0],'utf8'),transcript(nativeTranscript('same')));
+  await assert.rejects(migrateCppProfile(cpp,python,python),/must be separate/);
+});
 function zip(entries) {
   const parts=[], central=[]; let offset=0;
   for (const e of entries) {
