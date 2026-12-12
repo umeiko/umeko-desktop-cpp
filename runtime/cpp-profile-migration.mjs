@@ -10,6 +10,8 @@ const object = value => value && typeof value === 'object' && !Array.isArray(val
 const exists = file => fs.lstat(file).catch(error => {if (error.code !== 'ENOENT') throw error;});
 const validID = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value)
   && !['__proto__', 'constructor', 'prototype'].includes(value);
+const pathKey = file => process.platform === 'win32' ? path.normalize(file).toLowerCase() : path.normalize(file);
+const sameFile = (row, file) => typeof row.file === 'string' && pathKey(row.file) === pathKey(file);
 
 function within(root, candidate) {
   const relative = path.relative(root, candidate);
@@ -92,10 +94,9 @@ function settingsFromCpp(cpp, python) {
   }
   settings.providers = providers;
   const projects = Array.isArray(python.projects) ? [...python.projects] : [];
-  const workspaceKey = workspace => process.platform === 'win32' ? path.normalize(workspace).toLowerCase() : path.normalize(workspace);
   for (const project of Array.isArray(cpp.projects) ? cpp.projects : []) {
     if (!path.isAbsolute(project?.path || '') || project.remotePath) continue;
-    if (!projects.some(row => row.path && workspaceKey(row.path) === workspaceKey(project.path))) {
+    if (!projects.some(row => row.path && pathKey(row.path) === pathKey(project.path))) {
       const {id,name,path,pinned,archived} = project;
       projects.push({id,name,path,pinned,archived});
     }
@@ -129,7 +130,7 @@ export async function migrateCppProfile(source, target, installDir) {
       const data = await readHeader(file);
       if (data) {
         sourceFiles.set(data.header.id,{file,...data});
-        sourcePaths.set(path.normalize(file),data.header.id);
+        sourcePaths.set(pathKey(file),data.header.id);
       }
     }
   }
@@ -150,13 +151,13 @@ export async function migrateCppProfile(source, target, installDir) {
     if (dsh && !/^dsh-[a-zA-Z0-9]+$/.test(sourceID)) continue;
     const candidate = id => dsh ? path.join(target,'dsh','transcripts',id+'.json') : path.join(migratedPi,id+'.jsonl');
     let id = sourceID;
-    if (occupied.has(id) && occupied.get(id).file !== candidate(id)) {
+    if (occupied.has(id) && !sameFile(occupied.get(id),candidate(id))) {
       const digest = hash(sourceKey + ':' + sourceID);
       id = dsh ? 'dsh-' + digest.slice(0,32) :
         `${digest.slice(0,8)}-${digest.slice(8,12)}-4${digest.slice(13,16)}-8${digest.slice(17,20)}-${digest.slice(20,32)}`;
     }
     const file = candidate(id);
-    if (occupied.has(id) && occupied.get(id).file !== file) throw Error('Conflicting migrated conversation ID');
+    if (occupied.has(id) && !sameFile(occupied.get(id),file)) throw Error('Conflicting migrated conversation ID');
     destinations.set(sourceID,{id,file,dsh});
   }
   const sessions = [...currentSessions];
@@ -180,7 +181,10 @@ export async function migrateCppProfile(source, target, installDir) {
       const header = {...transcript.header,id};
       if (typeof header.parentSession === 'string') {
         const parentFile = path.resolve(path.dirname(transcript.file),header.parentSession);
-        const parent = destinations.get(sourcePaths.get(path.normalize(parentFile)));
+        // Earlier stores may use a drive alias or a Windows 8.3 component.
+        const knownID = sourcePaths.get(pathKey(parentFile));
+        const canonical = knownID ? '' : await fs.realpath(parentFile).catch(() => '');
+        const parent = destinations.get(knownID || (canonical && sourcePaths.get(pathKey(canonical))));
         if (parent) header.parentSession = parent.file;
         else delete header.parentSession;
       }

@@ -33,7 +33,9 @@ test('native profile migration retains both editions’ chats, compatible settin
   const nativeTranscript = id => ({type:'session',version:3,id,cwd:workspace});
   const transcript = (header, rest = body) => JSON.stringify(header)+'\n'+rest;
   await fs.writeFile(files[0],transcript(nativeTranscript('same')));
-  await fs.writeFile(files[1],transcript({...nativeTranscript('branch'),parentSession:files[0]}));
+  const alias = path.join(base,'native-alias');
+  await fs.symlink(nativePi,alias,process.platform === 'win32' ? 'junction' : 'dir');
+  await fs.writeFile(files[1],transcript({...nativeTranscript('branch'),parentSession:path.join(alias,'same.jsonl')}));
   await fs.writeFile(path.join(dsh,'dsh-1.json'),'{"messages":[]}');
   const pythonFile = path.join(pythonPi,'same.jsonl');
   await fs.writeFile(pythonFile,transcript(nativeTranscript('same'),'{"existing":true}\n'));
