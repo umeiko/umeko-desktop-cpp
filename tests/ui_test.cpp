@@ -6234,12 +6234,19 @@ def create_provider(context): return Interactive(context)
     auto cleanup=qScopeGuard([&]{g->ui("delete",{{"id",id}});manager->closePage();window->setProperty("page","chat");});
     QVERIFY(g->runtimeConfig(g->ensure(id))["coordinatorTools"].toList().isEmpty());
     QVERIFY(manager->openPage("global-agents"));QTRY_VERIFY(find("globalAgentsPage"));auto page=find("globalAgentsPage");
+    const auto pane=find("webPane");
+    QVERIFY(pane);
+    QTRY_VERIFY(!pane->property("moving").toBool());
     QTRY_VERIFY(!page->property("state").toMap()["agents"].toList().isEmpty());
     QVERIFY(QMetaObject::invokeMethod(page,"form",Q_ARG(QVariant,id)));
     auto form=page->findChild<QObject*>("globalAgentFormScroll");QVERIFY(form);
+    const auto createDialog=page->findChild<QObject*>("createGlobalAgentDialog");
+    QVERIFY(createDialog);
+    QTRY_VERIFY(createDialog->property("opened").toBool());
     // The tools row shares the existing scrollable settings form.
     evaluate(form,"contentItem.contentY = Math.max(0, contentItem.contentHeight - contentItem.height)");
-    QTRY_VERIFY(find("globalAgentToolsButton")->isVisible());click("globalAgentToolsButton");
+    QTRY_VERIFY(find("globalAgentToolsButton") && find("globalAgentToolsButton")->isVisible());
+    click("globalAgentToolsButton");
     auto dialog=page->findChild<QObject*>("globalAgentToolsDialog");QVERIFY(dialog);QTRY_VERIFY(dialog->property("opened").toBool());
     QTRY_VERIFY(find("globalTool_read"));click("globalTool_read");
     QTRY_VERIFY(find("globalTool_write"));click("globalTool_write");
@@ -6261,7 +6268,8 @@ def create_provider(context): return Interactive(context)
     click("globalAgentToolsButton");QTRY_VERIFY(dialog->property("opened").toBool());
     click("selectAllGlobalAgentTools");
     const QVariantList allTools{"read","bash","powershell","edit","write","grep","find","ls"};
-    QVERIFY(!find("selectAllGlobalAgentTools")->isEnabled());
+    const auto selectAll=find("selectAllGlobalAgentTools");
+    QVERIFY(selectAll && !selectAll->isEnabled());
     click("doneGlobalAgentTools");click("confirmCreateGlobalAgent");QTRY_COMPARE(g->agents[id].toMap()["tools"].toList(),allTools);
     QCOMPARE(g->runtimeConfig(g->ensure(id))["coordinatorTools"].toList(),allTools);QTRY_COMPARE(shownTools(),allTools);
     QVERIFY(QMetaObject::invokeMethod(page,"form",Q_ARG(QVariant,id)));
@@ -7108,6 +7116,9 @@ Item {width:360;height:160
       const auto diagnostic=QString("width=%1 scale=%2 model=[%3,%4] send=[%5,%6] footer=[%7,%8]")
           .arg(width).arg(factor).arg(m.left()).arg(m.right()).arg(s.left()).arg(s.right()).arg(f.left()).arg(f.right());
       QVERIFY2(m.right()<=s.left()+.5 && s.right()<=f.right()+.5,qPrintable(diagnostic));
+      auto sendButton=child("sendButton");QVERIFY(sendButton);
+      const auto button=geometry(sendButton);
+      QVERIFY2(button.left()>=s.left()-.5 && button.right()<=f.right()+.5,qPrintable(diagnostic));
       for(const char*name:{"composerProviderName","composerModelName","composerModelChevron"}){
         auto label=child(name);QVERIFY(label);
         if(geometry(label).right()>m.right()+.5)for(auto ancestor=label;ancestor && ancestor!=model->parentItem();ancestor=ancestor->parentItem())

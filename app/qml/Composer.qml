@@ -198,13 +198,30 @@ Item {
                     Glyph { objectName: "composerModelChevron"; name: "chevron-down"; width: Math.min(Theme.icon(12), parent.width); height: Theme.icon(12); x: Math.max(0, Math.min(parent.width-width, (effortBadge.visible ? effortBadge.x + effortBadge.width : modelNameText.visible ? modelNameText.x + modelNameText.width : providerText.x + providerText.width) + 7)); anchors.verticalCenter: parent.verticalCenter }
                 } }
             }
-            Row {
+            Item {
                 id: trailingRow; objectName: "composerSendControls"
-                anchors.right: parent.right; anchors.bottom: parent.bottom; spacing: 13
-                TaskStatus { id: taskStatus; objectName: "composerTaskStatus"; status: backend.turnStatus; compact: true; width: Theme.icon(13) + 6 + taskMetrics.advanceWidth; visible: state.length > 0 && footer.trailingBudget >= sendButton.width + width + 13; anchors.verticalCenter: parent.verticalCenter }
-                Text { id: statusText; font.family: Theme.fontFamily; objectName: "composerStatus"; visible: footer.trailingBudget >= sendButton.width + (taskStatus.visible ? taskStatus.width + 13 : 0) + statusMetrics.advanceWidth + 13; text: backend.compacting ? I18n.t(backend.toolStatus) : backend.loading ? I18n.t(backend.toolStatus || "正在加载 Pi") : backend.running ? (backend.sessionBackend === "dsh" ? I18n.t("Enter 加入队列") : I18n.t("Enter 加入队列 · Ctrl+S 优先")) : I18n.t("Enter 发送"); font.pixelSize: Theme.font(10); color: Theme.muted; anchors.verticalCenter: parent.verticalCenter }
+                anchors.right: parent.right; anchors.bottom: parent.bottom
+                readonly property real spacing: 13
+                // Use the current control widths even while the pane is resizing.
+                width: sendButton.width + (statusText.visible ? statusText.width + spacing : 0) + (taskStatus.visible ? taskStatus.width + spacing : 0)
+                height: sendButton.height
+                TaskStatus {
+                    id: taskStatus; objectName: "composerTaskStatus"; status: backend.turnStatus; compact: true
+                    width: Theme.icon(13) + 6 + taskMetrics.advanceWidth
+                    visible: state.length > 0 && footer.trailingBudget >= sendButton.width + width + trailingRow.spacing
+                    anchors.right: statusText.visible ? statusText.left : sendButton.left
+                    anchors.rightMargin: trailingRow.spacing; anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                    id: statusText; font.family: Theme.fontFamily; objectName: "composerStatus"
+                    visible: footer.trailingBudget >= sendButton.width + (taskStatus.visible ? taskStatus.width + trailingRow.spacing : 0) + statusMetrics.advanceWidth + trailingRow.spacing
+                    text: backend.compacting ? I18n.t(backend.toolStatus) : backend.loading ? I18n.t(backend.toolStatus || "正在加载 Pi") : backend.running ? (backend.sessionBackend === "dsh" ? I18n.t("Enter 加入队列") : I18n.t("Enter 加入队列 · Ctrl+S 优先")) : I18n.t("Enter 发送")
+                    font.pixelSize: Theme.font(10); color: Theme.muted
+                    anchors.right: sendButton.left; anchors.rightMargin: trailingRow.spacing; anchors.verticalCenter: parent.verticalCenter
+                }
                 Rectangle {
                     id: sendButton; objectName: "sendButton"
+                    anchors.right: parent.right
                     readonly property bool stopAction: backend.running
                     readonly property bool disabled: backend.loading || backend.kernelBusy || (!stopAction && !prompt.text.trim().length && !backend.attachments.length)
                     Accessible.role: Accessible.Button
