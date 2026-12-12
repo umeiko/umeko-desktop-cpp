@@ -60,6 +60,12 @@ private slots:
       QVERIFY(U::writeJson(held, QVariantMap{}));
       workerRoot = directory.path() + "/worker";
       QVERIFY(QDir().mkpath(workerRoot + "/runtime"));
+      for (const auto &module : {"update-cleanup.mjs", "cpp-profile-migration.mjs"})
+        QVERIFY(QFile::copy(root + "/runtime/" + module, workerRoot + "/runtime/" + module));
+#ifdef Q_OS_WIN
+      QVERIFY(QDir().mkpath(workerRoot + "/app"));
+      QVERIFY(QFile::copy(root + "/app/update_windows.py", workerRoot + "/app/update_windows.py"));
+#endif
       QFile original(root + "/runtime/update-engine.mjs");
       QFile instrumented(workerRoot + "/runtime/update-engine.mjs");
       QVERIFY(original.open(QIODevice::ReadOnly) && instrumented.open(QIODevice::WriteOnly));

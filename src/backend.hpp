@@ -176,7 +176,6 @@ private:
   Backend *b;
   QVariantMap m_info, m_release, m_download;
   bool m_busy = false;
-  bool m_minimal = false;
   QString m_checked;
   QNetworkAccessManager *network;
   QTimer m_automatic;
@@ -188,8 +187,8 @@ private:
   bool downloadActive() const;
   void consumeDownload(QProcess *process);
   QString m_downloadDirectory;
-  void readRelease(QUrl url, bool minimalChannel = false);
-  void releaseResult(const QByteArray &raw, int code, bool minimalChannel);
+  void readRelease(QUrl url);
+  void releaseResult(const QByteArray &raw, int code);
   QVariantMap m_installation, updateJob;
   QString updateJobFile;
   void runUpdate();

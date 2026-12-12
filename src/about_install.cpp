@@ -19,16 +19,26 @@ void AppAbout::installUpdate() {
   auto directory = QCoreApplication::applicationDirPath();
 #ifdef Q_OS_MACOS
   directory = U::cleanPath(directory + "/../..");
-  const QString payload = "UmekoCpp/UmekoCpp.app", resources = "Contents/Resources";
+  const QString payload = "Umeko.app", resources = "Contents/Frameworks", previousResources = "Contents/Resources";
+  const QString targetExecutable = "Contents/MacOS/Umeko";
 #else
-  const QString payload = "UmekoCpp", resources = "";
+  const QString payload = "Umeko", resources = "_internal", previousResources;
+#ifdef Q_OS_WIN
+  const QString targetExecutable = "Umeko.exe";
+#else
+  const QString targetExecutable = "Umeko";
 #endif
-  updateJob = {{"repo", "umeko-desktop-cpp"}, {"version", m_download["version"]},
+#endif
+  const auto override = qEnvironmentVariable("UMEKO_PYTHON_DATA_DIR");
+  const auto anchor = override.isEmpty() ? QDir::homePath() + "/.umeko/desktop" : override;
+  updateJob = {{"repo", "umeko-desktop"}, {"version", m_download["version"]},
     {"archive", m_download["path"]}, {"archiveName", m_download["name"]}, {"sha256", m_download["sha256"]},
     {"cache", cache}, {"installDir", directory}, {"executable", QCoreApplication::applicationFilePath()},
-    {"resourceRelative", resources}, {"payloadRelative", payload}, {"parentPid", QCoreApplication::applicationPid()},
+    {"sourceResourceRelative", previousResources}, {"resourceRelative", resources},
+    {"payloadRelative", payload}, {"parentPid", QCoreApplication::applicationPid()},
     {"restartArgs", QStringList{"--data-dir", b->userDataDirectory()}}, {"language", b->language()},
-    {"edition", m_minimal ? "minimal" : "standard"}};
+    {"cppMigration", true}, {"profileDir", b->userDataDirectory()}, {"pythonProfileAnchor", anchor},
+    {"pythonProfileOverride", override}, {"targetExecutable", targetExecutable}};
   updateJobFile = cache + "/job.json";
   if (!U::writeJson(updateJobFile, updateJob)) {
     m_installation = {{"state", "error"}, {"message", "无法保存安装任务"}}; emit changed(); return;
@@ -73,7 +83,11 @@ void AppAbout::launchInstaller(QString executable) {
   }
   auto timer = new QTimer(this); auto elapsed = std::make_shared<QElapsedTimer>(); elapsed->start();
   connect(timer, &QTimer::timeout, this, [this,timer,elapsed] {
-    if (QFileInfo::exists(updateJobFile + ".ready")) {
+    if (QFileInfo::exists(updateJobFile + ".failure")) {
+      timer->stop(); timer->deleteLater(); m_busy = false;
+      m_installation = U::readJson(updateJobFile + ".failure", QVariantMap{}).toMap();
+      emit changed();
+    } else if (QFileInfo::exists(updateJobFile + ".ready")) {
       timer->stop(); timer->deleteLater();
       if (!U::writeJson(updateJobFile + ".commit", QVariantMap{{"confirmed", true}})) {
         m_busy = false; m_installation = {{"state", "error"}, {"message", "无法确认安装交接，当前程序保持运行。"}}; emit changed(); return;

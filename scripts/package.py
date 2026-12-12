@@ -70,7 +70,7 @@ def main():
     resources.mkdir(parents=True,exist_ok=True)
     # Built-in and external Widgets import the public QML components by a
     # relative filesystem URL. The executable's QRC alone cannot satisfy it.
-    for relative in ('app/qml', 'app/icons'):
+    for relative in ('app/qml', 'app/icons', 'app/update_windows.py'):
         copy(ROOT/relative, resources/relative)
     if os.name=='nt':
         vswhere=Path(os.environ.get('ProgramFiles(x86)','C:/Program Files (x86)'))/'Microsoft Visual Studio/Installer/vswhere.exe'

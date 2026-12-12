@@ -37,6 +37,8 @@ static void inputMethod(const char *executable) {
 #endif
 }
 int main(int argc, char **argv) {
+  if (argc == 4 && QByteArray(argv[1]) == "--update-process-helper")
+    return runUpdateProcessHelper(QString::fromLatin1(argv[2]));
   inputMethod(argv[0]);
   auto earlyRoot = QFileInfo(QString::fromLocal8Bit(argv[0])).absolutePath();
 #ifdef Q_OS_MACOS

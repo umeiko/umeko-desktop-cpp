@@ -3061,17 +3061,14 @@ Item {
     auto original = about->network;
     const auto oldRelease = about->m_release, oldDownload = about->m_download;
     const auto oldDirectory = about->m_downloadDirectory;
-    const bool wasMinimal = about->m_minimal;
     auto restore = qScopeGuard([&] {
       about->network = original;
-      about->m_minimal = wasMinimal;
       about->m_downloadDirectory = oldDirectory;
       about->m_release = oldRelease;
       about->m_download = oldDownload;
       emit about->changed();
     });
     about->network = &network;
-    about->m_minimal = false;
     about->m_downloadDirectory = directory.filePath("updates");
     QString family;
 #ifdef Q_OS_WIN
@@ -3086,15 +3083,14 @@ Item {
         (QSysInfo::buildCpuArchitecture() == "arm64" ? "-arm64" : "-x64");
     const auto extension = family == "linux" ? ".tar.gz" : ".zip";
     const QByteArray payload(600000, 'x');
-    const auto project = QString("https://github.com/umeiko/umeko-desktop-cpp");
-    const auto metadata = [&](bool minimal) {
-      const auto tag = QString("v99.0.0") + (minimal ? "-minimal" : "");
-      const auto name = "UmekoCpp-" + tag + "-" + target + extension;
+    const auto project = QString("https://github.com/umeiko/umeko-desktop");
+    const auto metadata = [&](QString tag, bool unsupported = false) {
+      const auto name = "Umeko-" + tag.mid(1) + "-" + (unsupported ? "other-x64" : target) + "-0123abc" + extension;
       return QJsonDocument(
                  QJsonObject{
                      {"tag_name", tag},
                      {"draft", false},
-                     {"prerelease", minimal},
+                     {"prerelease", false},
                      {"html_url", project + "/releases/tag/" + tag},
                      {"assets",
                       QJsonArray{QJsonObject{
@@ -3110,15 +3106,15 @@ Item {
                                        .toHex())}}}}})
           .toJson();
     };
-    network.add(metadata(false));
+    network.add(metadata("v0.9.1"));
     about->checkUpdates();
     QTRY_VERIFY_WITH_TIMEOUT(!about->busy(), 10000);
     QCOMPARE(about->release()["state"].toString(), QString("available"));
     const auto beforeFallback = network.urls.size();
-    network.add({}, 0); network.add(metadata(false));
+    network.add({}, 0); network.add(metadata("v0.9.1"));
     about->m_updateProxy = "http://fixture.invalid:8080";
     about->m_busy = true;
-    about->readRelease(QUrl("https://api.github.com/repos/umeiko/umeko-desktop-cpp/releases/latest"));
+    about->readRelease(QUrl("https://api.github.com/repos/umeiko/umeko-desktop/releases/latest"));
     QTRY_VERIFY_WITH_TIMEOUT(!about->busy(), 10000);
     QCOMPARE(about->release()["state"].toString(), QString("available"));
     QCOMPARE(network.urls.size(), beforeFallback + 2);
@@ -3134,7 +3130,7 @@ Item {
     QVERIFY(downloaded.open(QIODevice::ReadOnly));
     QCOMPARE(downloaded.readAll(), payload);
     downloaded.close();
-    QCOMPARE(about->download()["version"].toString(), QString("v99.0.0"));
+    QCOMPARE(about->download()["version"].toString(), QString("v0.9.1"));
     QCOMPARE(about->download()["sha256"].toString(),
              QString::fromLatin1(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex()));
     click("sidebarUpdateButton");
@@ -3157,14 +3153,18 @@ Item {
                  .entryList(QDir::Files | QDir::Hidden)
                  .size(),
              0);
-    about->m_minimal = true;
-    network.add(metadata(false));
-    network.add(metadata(true));
+    network.add(metadata("v0.1.0"));
     about->checkUpdates();
     QTRY_VERIFY_WITH_TIMEOUT(!about->busy(), 10000);
-    QVERIFY(about->release()["asset"].toMap()["name"].toString().contains(
-        "-minimal-"));
-    QVERIFY(network.urls.last().path().endsWith("/v99.0.0-minimal"));
+    QCOMPARE(about->release()["state"].toString(), QString("available"));
+    QVERIFY(about->release()["asset"].toMap()["name"].toString().startsWith("Umeko-0.1.0-"));
+    QCOMPARE(network.urls.last().path(), QString("/repos/umeiko/umeko-desktop/releases/latest"));
+
+    network.add(metadata("v0.9.1", true));
+    about->checkUpdates();
+    QTRY_VERIFY_WITH_TIMEOUT(!about->busy(), 10000);
+    QCOMPARE(about->release()["state"].toString(), QString("unsupported"));
+    QVERIFY(about->release()["asset"].toMap().isEmpty());
   }
   void updateDownloadProgressUi() {
     auto about = qobject_cast<AppAbout *>(backend->appAbout());
